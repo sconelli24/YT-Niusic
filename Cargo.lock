@@ -4784,7 +4784,7 @@ dependencies = [
 
 [[package]]
 name = "yt-niusic"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4803,6 +4803,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "unicode-width",
  "windows-sys 0.61.2",
  "winresource",
  "zeroize",

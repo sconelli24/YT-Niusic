@@ -18,6 +18,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use tokio::sync::{mpsc, oneshot};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::audio::{AudioEngine, PlaybackStatus};
@@ -2151,13 +2152,13 @@ impl TuiApp {
     }
 }
 
-fn format_track_item<'a>(
+fn format_track_line(
     index: usize,
     track: &Track,
     is_playing: bool,
     rating: Option<LikeStatus>,
     width: usize,
-) -> ListItem<'a> {
+) -> String {
     let dur = track
         .duration_secs
         .map(format_secs)
@@ -2173,11 +2174,21 @@ fn format_track_item<'a>(
         _ => "",
     };
     let label = format!("{} — {}", track.title, track.artist);
-    let fixed_chars = prefix.chars().count() + marker.chars().count() + dur.chars().count() + 2;
-    let max_label = width.saturating_sub(fixed_chars).max(10);
+    let fixed_cols = prefix.width() + marker.width() + dur.width() + 2;
+    let max_label = width.saturating_sub(fixed_cols).max(10);
     let truncated = truncate_str(&label, max_label);
-    let pad = max_label.saturating_sub(truncated.chars().count());
-    let line_str = format!("{prefix}{marker}{truncated}{} {dur}", " ".repeat(pad));
+    let pad = max_label.saturating_sub(truncated.width());
+    format!("{prefix}{marker}{truncated}{} {dur}", " ".repeat(pad))
+}
+
+fn format_track_item<'a>(
+    index: usize,
+    track: &Track,
+    is_playing: bool,
+    rating: Option<LikeStatus>,
+    width: usize,
+) -> ListItem<'a> {
+    let line_str = format_track_line(index, track, is_playing, rating, width);
 
     let style = if is_playing {
         Style::default()
@@ -2202,17 +2213,30 @@ fn format_album_item<'a>(index: usize, album: &AlbumSummary, width: usize) -> Li
     )))
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else if max_chars > 1 {
-        let mut out: String = s.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
-    } else {
-        s.chars().take(max_chars).collect()
+fn truncate_str(s: &str, max_cols: usize) -> String {
+    if s.width() <= max_cols {
+        return s.to_string();
     }
+    if max_cols == 0 {
+        return String::new();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
 }
 
 fn format_secs(total: u32) -> String {
@@ -2295,4 +2319,55 @@ pub async fn run_tui(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(title: &str, artist: &str, secs: u32) -> Track {
+        Track {
+            id: "test_id".to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: None,
+            duration_secs: Some(secs),
+            cover_url: None,
+        }
+    }
+
+    #[test]
+    fn cjk_and_fullwidth_tracks_align_duration_to_same_column_as_ascii() {
+        let width = 76usize;
+        let ascii = sample_track("Obsessed", "Ayumu Imazu", 245);
+        let jp_short = sample_track("絆ノ奇跡", "THE FIRST TAKE", 284);
+        let jp_long = sample_track(
+            "【Cover】シルシ／LiSA Covered by ハコニワリリィ",
+            "MARUMOCHI from HoneyWorks",
+            312,
+        );
+
+        let line_ascii = format_track_line(13, &ascii, false, None, width);
+        let line_jp_short = format_track_line(5, &jp_short, false, Some(LikeStatus::Like), width);
+        let line_jp_long = format_track_line(25, &jp_long, false, None, width);
+
+        assert_eq!(line_ascii.width(), width - 1);
+        assert_eq!(line_jp_short.width(), width - 1);
+        assert_eq!(line_jp_long.width(), width - 1);
+        assert!(line_ascii.ends_with(" 04:05"));
+        assert!(line_jp_short.ends_with(" 04:44"));
+        assert!(line_jp_long.ends_with(" 05:12"));
+        assert!(line_jp_long.contains('…'));
+    }
+
+    #[test]
+    fn truncate_str_respects_display_columns() {
+        // Each Japanese char is 2 columns: "幾田りら" = 8 cols
+        assert_eq!(truncate_str("幾田りら", 8), "幾田りら");
+        let t = truncate_str("幾田りら - スパークル", 8);
+        assert!(t.width() <= 8);
+        assert!(t.ends_with('…'));
+        assert_eq!(truncate_str("幾田りら", 1), "…");
+        assert_eq!(truncate_str("幾田りら", 0), "");
+    }
 }
