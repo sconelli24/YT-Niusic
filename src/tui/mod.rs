@@ -107,7 +107,7 @@ enum AsyncEvent {
     UpdateFinished(Result<String, String>),
     TrackRatingLoaded {
         track_id: String,
-        result: Result<LikeStatus, String>,
+        result: Result<Option<LikeStatus>, String>,
     },
     TrackRatingSaved {
         track_id: String,
@@ -535,7 +535,8 @@ impl TuiApp {
             if let Some(secs) = stream.duration_secs {
                 self.duration = Some(Duration::from_secs(secs.into()));
             }
-            self.audio.play_stream(track.id, stream);
+            self.audio.play_stream(track.id.clone(), stream);
+            self.sync_playback_history(&track.id);
             return;
         }
 
@@ -552,6 +553,30 @@ impl TuiApp {
                 track_id: tid,
                 result: res,
             });
+        });
+    }
+
+    /// Registra la pista en el historial de YouTube Music (vía `videostatsPlaybackUrl`)
+    /// y la refleja inmediatamente al inicio del historial local si está abierto.
+    fn sync_playback_history(&mut self, track_id: &str) {
+        if self.library_section == LibrarySection::History
+            && let Some(curr) = self.queue.current().cloned()
+            && curr.id == track_id
+        {
+            self.library_tracks.retain(|t| t.id != curr.id);
+            self.library_tracks.insert(0, curr);
+        }
+
+        if !self.auth_status.has_cookie {
+            return;
+        }
+
+        let ytm = self.ytm.clone();
+        let tid = track_id.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = ytm.record_playback_history(&tid).await {
+                tracing::debug!("No se pudo sincronizar historial en YTM para {tid}: {e}");
+            }
         });
     }
 
@@ -1088,7 +1113,8 @@ impl TuiApp {
                         if let Some(secs) = stream.duration_secs {
                             self.duration = Some(Duration::from_secs(secs.into()));
                         }
-                        self.audio.play_stream(track_id, stream);
+                        self.audio.play_stream(track_id.clone(), stream);
+                        self.sync_playback_history(&track_id);
                     }
                     Err(e) => {
                         self.playback_status = PlaybackStatus::Error(e.clone());
@@ -1236,7 +1262,7 @@ impl TuiApp {
                 if self.rating_loading_for.as_deref() == Some(track_id.as_str()) {
                     self.rating_loading_for = None;
                 }
-                if let Ok(status) = result {
+                if let Ok(Some(status)) = result {
                     self.track_ratings.insert(track_id, status);
                 }
             }
@@ -2018,15 +2044,12 @@ impl TuiApp {
 
         let track_line = if let Some(t) = self.queue.current() {
             let codec = self.codec_label.as_deref().unwrap_or("AAC");
-            let mut spans = vec![
-                Span::styled(
-                    format!(" {state_label}: {} ", t.title),
-                    Style::default()
-                        .fg(AMBER_BRIGHT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("— {}  ", t.artist), Style::default().fg(AMBER_MAIN)),
-            ];
+            let mut spans = vec![Span::styled(
+                format!(" {state_label} "),
+                Style::default()
+                    .fg(AMBER_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            )];
             if self.auth_status.has_cookie {
                 match self.track_ratings.get(&t.id).copied() {
                     Some(LikeStatus::Like) => spans.push(Span::styled(
@@ -2050,6 +2073,16 @@ impl TuiApp {
                     None => {}
                 }
             }
+            spans.push(Span::styled(
+                format!("{} ", t.title),
+                Style::default()
+                    .fg(AMBER_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                format!("— {}  ", t.artist),
+                Style::default().fg(AMBER_MAIN),
+            ));
             spans.push(Span::styled(
                 format!("[{codec}]"),
                 Style::default().fg(AMBER_DIM),

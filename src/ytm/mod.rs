@@ -485,7 +485,8 @@ impl YtmClient {
     }
 
     /// Consulta en YouTube Music si la canción actual tiene Me gusta, No me gusta o ninguno.
-    pub async fn get_track_like_status(&self, video_id: &str) -> Result<LikeStatus> {
+    /// Devuelve `Ok(None)` si la respuesta no incluye el estado de calificación.
+    pub async fn get_track_like_status(&self, video_id: &str) -> Result<Option<LikeStatus>> {
         let mut fields = serde_json::Map::new();
         fields.insert("videoId".into(), serde_json::Value::String(video_id.to_string()));
         fields.insert(
@@ -495,7 +496,7 @@ impl YtmClient {
         fields.insert("isAudioOnly".into(), serde_json::Value::Bool(true));
 
         let json = self.ytm_authed_post("next", fields).await?;
-        Ok(extract_like_status_from_next(&json, video_id).unwrap_or(LikeStatus::Indifferent))
+        Ok(extract_like_status_from_next(&json, video_id))
     }
 
     /// Envía calificación Like, Dislike o Indifferent (quitar voto) a YouTube Music.
@@ -514,16 +515,59 @@ impl YtmClient {
         Ok(())
     }
 
-    async fn ytm_authed_post(
-        &self,
-        endpoint: &str,
-        extra_fields: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<serde_json::Value> {
-        const YTM_ORIGIN: &str = "https://music.youtube.com";
-        const YTM_WEB_REMIX_VER: &str = "1.20241216.01.00";
-        const YTM_UA: &str =
-            "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+    /// Registra la reproducción de una canción en el historial oficial de YouTube Music
+    /// enviando el ping autenticado a `playbackTracking.videostatsPlaybackUrl`.
+    pub async fn record_playback_history(&self, video_id: &str) -> Result<()> {
+        let mut fields = serde_json::Map::new();
+        fields.insert("videoId".into(), serde_json::Value::String(video_id.to_string()));
+        let json = self.ytm_authed_post("player", fields).await?;
 
+        let base_url = json
+            .pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("YouTube Music no devolvió videostatsPlaybackUrl"))?;
+
+        let cpn = generate_cpn();
+        let tracking_url = build_playback_tracking_url(base_url, &cpn);
+        let (auth, sapisidhash) = self.load_stored_auth()?;
+
+        let client = sd_reqwest::Client::builder()
+            .user_agent(YTM_UA)
+            .timeout(Duration::from_secs(12))
+            .build()
+            .context("No se pudo crear cliente HTTP para historial de YouTube Music")?;
+
+        let mut req = client
+            .get(&tracking_url)
+            .header(sd_reqwest::header::ORIGIN, YTM_ORIGIN)
+            .header(sd_reqwest::header::REFERER, format!("{YTM_ORIGIN}/"))
+            .header(sd_reqwest::header::AUTHORIZATION, sapisidhash)
+            .header(sd_reqwest::header::COOKIE, &auth.cookie)
+            .header(
+                "X-Goog-AuthUser",
+                auth.session_index.as_deref().unwrap_or("0"),
+            );
+
+        if let Some(page_id) = auth.channel_syncid.as_deref() {
+            req = req.header("X-Goog-PageId", page_id);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .context("Error de red al sincronizar historial con YouTube Music")?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "YouTube Music rechazó el registro de historial ({})",
+                resp.status()
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn load_stored_auth(&self) -> Result<(StoredAuthCookie, String)> {
         let raw_json = Zeroizing::new(
             EncryptedCacheStorage::new(&self.storage_dir)
                 .read()
@@ -533,10 +577,20 @@ impl YtmClient {
             .context("No se pudo leer la sesión cifrada local")?;
         let auth = parsed
             .auth_cookie
-            .ok_or_else(|| anyhow!("Inicia sesión con Google para usar Me gusta / No me gusta"))?;
+            .ok_or_else(|| anyhow!("Inicia sesión con Google para usar esta función"))?;
 
         let sapisidhash = build_sapisidhash(&auth.cookie, YTM_ORIGIN)
             .ok_or_else(|| anyhow!("Falta cookie SAPISID para firmar la petición a YouTube Music"))?;
+
+        Ok((auth, sapisidhash))
+    }
+
+    async fn ytm_authed_post(
+        &self,
+        endpoint: &str,
+        extra_fields: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let (auth, sapisidhash) = self.load_stored_auth()?;
 
         let client = sd_reqwest::Client::builder()
             .user_agent(YTM_UA)
@@ -596,6 +650,44 @@ impl YtmClient {
 
         serde_json::from_str(&text).context("Respuesta JSON inválida de YouTube Music")
     }
+}
+
+const YTM_ORIGIN: &str = "https://music.youtube.com";
+const YTM_WEB_REMIX_VER: &str = "1.20241216.01.00";
+const YTM_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+
+fn generate_cpn() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut state = nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if state == 0 {
+        state = 0x2545_f491_4f6c_dd1d;
+    }
+
+    let mut out = String::with_capacity(16);
+    for _ in 0..16 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let idx = (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 58) as usize;
+        out.push(ALPHABET[idx & 63] as char);
+    }
+    out
+}
+
+fn build_playback_tracking_url(base_url: &str, cpn: &str) -> String {
+    let rewritten = base_url
+        .replacen("https://s.youtube.com/", "https://music.youtube.com/", 1)
+        .replacen("http://s.youtube.com/", "https://music.youtube.com/", 1);
+    let sep = if rewritten.contains('?') { '&' } else { '?' };
+    format!("{rewritten}{sep}ver=2&c=WEB_REMIX&cver={YTM_WEB_REMIX_VER}&cpn={cpn}")
 }
 
 #[derive(Deserialize)]
@@ -660,7 +752,7 @@ fn parse_like_str(s: &str) -> Option<LikeStatus> {
 }
 
 fn extract_like_status_from_next(json: &serde_json::Value, video_id: &str) -> Option<LikeStatus> {
-    fn walk(val: &serde_json::Value, target_vid: Option<&str>) -> Option<LikeStatus> {
+    fn walk_legacy(val: &serde_json::Value, target_vid: Option<&str>) -> Option<LikeStatus> {
         match val {
             serde_json::Value::Object(map) => {
                 if let Some(renderer) = map.get("likeButtonRenderer").and_then(|v| v.as_object()) {
@@ -685,7 +777,7 @@ fn extract_like_status_from_next(json: &serde_json::Value, video_id: &str) -> Op
                     }
                 }
                 for child in map.values() {
-                    if let Some(found) = walk(child, target_vid) {
+                    if let Some(found) = walk_legacy(child, target_vid) {
                         return Some(found);
                     }
                 }
@@ -693,7 +785,7 @@ fn extract_like_status_from_next(json: &serde_json::Value, video_id: &str) -> Op
             }
             serde_json::Value::Array(arr) => {
                 for item in arr {
-                    if let Some(found) = walk(item, target_vid) {
+                    if let Some(found) = walk_legacy(item, target_vid) {
                         return Some(found);
                     }
                 }
@@ -703,7 +795,89 @@ fn extract_like_status_from_next(json: &serde_json::Value, video_id: &str) -> Op
         }
     }
 
-    walk(json, Some(video_id)).or_else(|| walk(json, None))
+    fn walk_view_model(val: &serde_json::Value) -> Option<LikeStatus> {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(vm) = map.get("likeButtonViewModel") {
+                    if let Some(st) = vm
+                        .pointer("/likeStatusEntity/likeStatus")
+                        .or_else(|| vm.pointer("/likeButtonViewModel/likeStatusEntity/likeStatus"))
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_like_str)
+                    {
+                        return Some(st);
+                    }
+                }
+                for child in map.values() {
+                    if let Some(found) = walk_view_model(child) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Some(found) = walk_view_model(item) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_from_framework_updates(json: &serde_json::Value) -> Option<LikeStatus> {
+        let mutations = json
+            .pointer("/frameworkUpdates/entityBatchUpdate/mutations")
+            .and_then(|v| v.as_array())?;
+        for m in mutations {
+            if let Some(st) = m
+                .pointer("/payload/likeStatusEntity/likeStatus")
+                .and_then(|v| v.as_str())
+                .and_then(parse_like_str)
+            {
+                return Some(st);
+            }
+        }
+        None
+    }
+
+    fn walk_like_status_entity(val: &serde_json::Value) -> Option<LikeStatus> {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(st) = map
+                    .get("likeStatusEntity")
+                    .and_then(|e| e.get("likeStatus"))
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_like_str)
+                {
+                    return Some(st);
+                }
+                for child in map.values() {
+                    if let Some(found) = walk_like_status_entity(child) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Some(found) = walk_like_status_entity(item) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    walk_legacy(json, Some(video_id))
+        .or_else(|| walk_view_model(json))
+        .or_else(|| extract_from_framework_updates(json))
+        .or_else(|| walk_like_status_entity(json))
+        .or_else(|| walk_legacy(json, None))
 }
 
 /// Selecciona el stream de audio no-DRM compatible con Symphonia/Rodio de mayor bitrate.
@@ -1104,5 +1278,65 @@ mod tests {
             extract_like_status_from_next(&fallback_payload, "any_id"),
             Some(LikeStatus::Indifferent)
         );
+    }
+
+    #[test]
+    fn extract_like_status_supports_viewmodel_and_framework_updates() {
+        let vm_payload = serde_json::json!({
+            "contents": {
+                "likeButtonViewModel": {
+                    "likeButtonViewModel": {
+                        "likeStatusEntity": {
+                            "key": "EgtpWjhwcVZTU01PWSA-KAE%3D",
+                            "likeStatus": "LIKE"
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            extract_like_status_from_next(&vm_payload, "iZ8pqVSSMOY"),
+            Some(LikeStatus::Like)
+        );
+
+        let fw_payload = serde_json::json!({
+            "frameworkUpdates": {
+                "entityBatchUpdate": {
+                    "mutations": [
+                        {
+                            "entityKey": "EgtpWjhwcVZTU01PWSA-KAE%3D",
+                            "payload": {
+                                "likeStatusEntity": {
+                                    "key": "EgtpWjhwcVZTU01PWSA-KAE%3D",
+                                    "likeStatus": "DISLIKE"
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            extract_like_status_from_next(&fw_payload, "iZ8pqVSSMOY"),
+            Some(LikeStatus::Dislike)
+        );
+    }
+
+    #[test]
+    fn playback_tracking_url_rewrites_host_and_appends_params() {
+        let url = build_playback_tracking_url(
+            "https://s.youtube.com/api/stats/playback?ns=yt&el=detailpage&docid=abc123",
+            "0123456789abcdef",
+        );
+        assert!(url.starts_with("https://music.youtube.com/api/stats/playback?ns=yt&el=detailpage&docid=abc123&"));
+        assert!(url.contains("ver=2"));
+        assert!(url.contains("c=WEB_REMIX"));
+        assert!(url.contains("cpn=0123456789abcdef"));
+
+        let cpn1 = generate_cpn();
+        let cpn2 = generate_cpn();
+        assert_eq!(cpn1.len(), 16);
+        assert_eq!(cpn2.len(), 16);
+        assert_ne!(cpn1, cpn2);
     }
 }
