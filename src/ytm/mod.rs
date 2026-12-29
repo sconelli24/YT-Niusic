@@ -11,8 +11,8 @@ use rustypipe::error::{Error as RpError, ExtractionError, UnavailabilityReason};
 use rustypipe::model::paginator::{ContinuationEndpoint, Paginator};
 use rustypipe::model::traits::FromYtItem;
 use rustypipe::model::{
-    AlbumItem, AlbumType, AudioCodec, AudioStream, AudioTrackType, MusicAlbum, MusicPlaylist,
-    MusicPlaylistItem, Thumbnail, TrackItem,
+    AlbumItem, AlbumType, AudioCodec, AudioStream, AudioTrackType, MusicAlbum, MusicArtist,
+    MusicPlaylist, MusicPlaylistItem, Thumbnail, TrackItem,
 };
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
@@ -59,6 +59,25 @@ pub struct AlbumDetail {
     pub summary: AlbumSummary,
     pub tracks: Vec<Track>,
     pub playlist_id: Option<String>,
+}
+
+/// Artista devuelto por la búsqueda.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistSummary {
+    pub id: String,
+    pub name: String,
+}
+
+/// Página de un artista.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistDetail {
+    pub id: String,
+    pub name: String,
+    pub top_tracks: Vec<Track>,
+    /// Playlist con todas sus canciones.
+    pub songs_playlist_id: Option<String>,
+    /// Discografía: primero álbumes, luego EP y sencillos, del más nuevo al más viejo.
+    pub albums: Vec<AlbumSummary>,
 }
 
 /// Playlist guardada en la biblioteca.
@@ -329,6 +348,38 @@ impl YtmClient {
             .context("Error al buscar álbumes en YouTube Music")?;
 
         Ok(res.items.items.into_iter().map(map_album_item).collect())
+    }
+
+    /// Busca artistas en YouTube Music.
+    pub async fn search_artists(&self, query: &str) -> Result<Vec<ArtistSummary>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = self
+            .music_query()
+            .music_search_artists(q)
+            .await
+            .context("Error al buscar artistas en YouTube Music")?;
+
+        let artists = res.items.items.into_iter();
+        Ok(artists
+            .map(|a| ArtistSummary {
+                id: a.id,
+                name: a.name,
+            })
+            .collect())
+    }
+
+    /// Obtiene las canciones más escuchadas y la discografía completa de un artista.
+    pub async fn get_artist(&self, artist_id: &str) -> Result<ArtistDetail> {
+        let artist = self
+            .music_query()
+            .music_artist(artist_id, true)
+            .await
+            .context("Error al cargar el artista de YouTube Music")?;
+
+        Ok(map_artist_detail(artist))
     }
 
     /// Obtiene el detalle completo y todas las canciones de un álbum.
@@ -1278,6 +1329,24 @@ fn map_album_item(a: AlbumItem) -> AlbumSummary {
         year: a.year,
         album_type: album_type_label(a.album_type),
         cover_url: best_thumbnail(&a.cover),
+    }
+}
+
+fn map_artist_detail(mut a: MusicArtist) -> ArtistDetail {
+    a.albums.sort_by_key(|album| {
+        let kind = match album.album_type {
+            AlbumType::Single => 2,
+            AlbumType::Ep => 1,
+            _ => 0,
+        };
+        (kind, std::cmp::Reverse(album.year))
+    });
+    ArtistDetail {
+        id: a.id,
+        name: a.name,
+        top_tracks: a.tracks.into_iter().map(map_track).collect(),
+        songs_playlist_id: a.tracks_playlist_id,
+        albums: a.albums.into_iter().map(map_album_item).collect(),
     }
 }
 

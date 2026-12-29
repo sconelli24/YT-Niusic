@@ -151,6 +151,7 @@ impl TuiApp {
         }
         self.searching = true;
         self.selected_album = None;
+        self.selected_artist = None;
         if matches!(self.tab, Tab::Auth | Tab::Library) {
             self.tab = Tab::Songs;
         }
@@ -162,6 +163,14 @@ impl TuiApp {
         tokio::spawn(async move {
             let res = ytm1.search_songs(&q1).await.map_err(error_text);
             let _ = tx1.send(AsyncEvent::SongsLoaded(res));
+        });
+
+        let ytm3 = self.ytm.clone();
+        let tx3 = self.tx.clone();
+        let q3 = q.clone();
+        tokio::spawn(async move {
+            let res = ytm3.search_artists(&q3).await.map_err(error_text);
+            let _ = tx3.send(AsyncEvent::ArtistsLoaded(res));
         });
 
         let ytm2 = self.ytm.clone();
@@ -223,6 +232,17 @@ impl TuiApp {
         tokio::spawn(async move {
             let res = ytm.get_album(&album_id).await.map_err(error_text);
             let _ = tx.send(AsyncEvent::AlbumDetailLoaded(res));
+        });
+    }
+
+    pub(super) fn open_artist(&mut self, artist_id: String) {
+        self.loading_album = true;
+        self.status_line = "LOADING ARTIST...".to_string();
+        let ytm = self.ytm.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = ytm.get_artist(&artist_id).await.map_err(error_text);
+            let _ = tx.send(AsyncEvent::ArtistDetailLoaded(res));
         });
     }
 
@@ -449,9 +469,11 @@ impl TuiApp {
                 self.searching = false;
                 match res {
                     Ok(tracks) => {
-                        self.status_line = format!("FOUND {} SONGS", tracks.len());
+                        if self.tab != Tab::Artists {
+                            self.status_line = format!("FOUND {} SONGS", tracks.len());
+                            self.catalog_state.select(Some(0));
+                        }
                         self.songs = tracks;
-                        self.catalog_state.select(Some(0));
                     }
                     Err(e) => self.status_line = format!("ERR: {e}"),
                 }
@@ -460,6 +482,33 @@ impl TuiApp {
                 self.searching = false;
                 match res {
                     Ok(albums) => self.albums = albums,
+                    Err(e) => self.status_line = format!("ERR: {e}"),
+                }
+            }
+            AsyncEvent::ArtistsLoaded(res) => {
+                self.searching = false;
+                match res {
+                    Ok(artists) => {
+                        if self.tab == Tab::Artists {
+                            self.status_line = format!("FOUND {} ARTISTS", artists.len());
+                            self.catalog_state.select(Some(0));
+                        }
+                        self.artists = artists;
+                    }
+                    Err(e) => self.status_line = format!("ERR: {e}"),
+                }
+            }
+            AsyncEvent::ArtistDetailLoaded(res) => {
+                self.loading_album = false;
+                match res {
+                    Ok(artist) => {
+                        self.status_line =
+                            format!("ARTIST: {} ({} RELEASES)", artist.name, artist.albums.len());
+                        self.selected_artist = Some(artist);
+                        if self.visible_artist().is_some() {
+                            self.catalog_state.select(Some(0));
+                        }
+                    }
                     Err(e) => self.status_line = format!("ERR: {e}"),
                 }
             }

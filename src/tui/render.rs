@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::artist::{ArtistRow, artist_rows};
 use super::{FocusPane, InputMode, LibrarySection, Screen, Tab, TuiApp};
 use crate::audio::PlaybackStatus;
 use crate::security::ENCRYPTED_SESSION_FILE;
@@ -255,6 +256,7 @@ impl TuiApp {
             tab_span("[2:ALBUMS]", self.tab == Tab::Albums),
             tab_span("[3:LIBRARY]", self.tab == Tab::Library),
             tab_span(auth_tag, self.tab == Tab::Auth),
+            tab_span("[5:ARTISTS]", self.tab == Tab::Artists),
         ]);
 
         let block = Block::default()
@@ -274,7 +276,7 @@ impl TuiApp {
 
     fn draw_catalog(&mut self, frame: &mut Frame, area: Rect) {
         let title = if self.loading_album {
-            " [ CATALOG // LOADING TRACKS... ] "
+            " [ CATALOG // LOADING... ] "
         } else if self.selected_album.is_some() {
             " [ CATALOG // TRACKS (ESC: BACK) ] "
         } else {
@@ -288,6 +290,10 @@ impl TuiApp {
                     LibrarySection::Playlists => " [ LIBRARY // PLAYLISTS (h/l/b/m) ] ",
                 },
                 Tab::Auth => " [ SYSTEM // ACCOUNT & DPAPI ] ",
+                Tab::Artists if self.selected_artist.is_some() => {
+                    " [ CATALOG // ARTIST (ESC: BACK) ] "
+                }
+                Tab::Artists => " [ CATALOG // ARTISTS ] ",
             }
         };
 
@@ -335,7 +341,7 @@ impl TuiApp {
                 Tab::Songs => {
                     if self.songs.is_empty() {
                         vec![ListItem::new(Line::from(Span::styled(
-                            " > Press '/' to search songs or albums, Enter to play.",
+                            " > Press '/' to search songs, albums or artists, Enter to play.",
                             Style::default().fg(AMBER_DIM),
                         )))]
                     } else {
@@ -408,6 +414,56 @@ impl TuiApp {
                     }
                 }
                 Tab::Auth => Vec::new(),
+                Tab::Artists => {
+                    if let Some(artist) = self.visible_artist() {
+                        artist_rows(artist)
+                            .into_iter()
+                            .map(|row| match row {
+                                ArtistRow::Track(i, t) => format_track_item(
+                                    i,
+                                    t,
+                                    current_id == Some(t.id.as_str()),
+                                    self.track_ratings.get(&t.id).copied(),
+                                    inner_width,
+                                ),
+                                ArtistRow::AllSongs(_) => text_item(
+                                    "   » ALL SONGS",
+                                    inner_width,
+                                    Style::default()
+                                        .fg(AMBER_BRIGHT)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                ArtistRow::Album(i, a) => {
+                                    let year =
+                                        a.year.map(|y| format!("{y}, ")).unwrap_or_default();
+                                    text_item(
+                                        &format!("  {i:02} {} ({year}{})", a.title, a.album_type),
+                                        inner_width,
+                                        Style::default().fg(AMBER_MAIN),
+                                    )
+                                }
+                            })
+                            .collect()
+                    } else if self.artists.is_empty() {
+                        vec![text_item(
+                            " > Press '/' to search artists.",
+                            inner_width,
+                            Style::default().fg(AMBER_DIM),
+                        )]
+                    } else {
+                        self.artists
+                            .iter()
+                            .enumerate()
+                            .map(|(i, a)| {
+                                text_item(
+                                    &format!("  {:02} {}", i + 1, a.name),
+                                    inner_width,
+                                    Style::default().fg(AMBER_MAIN),
+                                )
+                            })
+                            .collect()
+                    }
+                }
             }
         };
 
@@ -716,7 +772,7 @@ impl TuiApp {
         ]);
 
         let help_line = Line::from(Span::styled(
-            " [/]Find [1-4]Tabs [Tab]Pane [Enter]Play [Space]Pause [n/p]Next/Prev [←/→]Seek [+/-]Vol [f/L]Like [D]Dislike [a]Autoplay [e]Queue [q]Quit",
+            " [/]Find [1-5]Tabs [Tab]Pane [Enter]Play [Space]Pause [n/p]Next/Prev [←/→]Seek [+/-]Vol [f/L]Like [D]Dislike [a]Autoplay [e]Queue [q]Quit",
             Style::default().fg(BRONZE),
         ));
 
@@ -771,6 +827,13 @@ fn format_track_item<'a>(
         Style::default().fg(AMBER_MAIN)
     };
     ListItem::new(Line::from(Span::styled(line_str, style)))
+}
+
+fn text_item(text: &str, width: usize, style: Style) -> ListItem<'static> {
+    ListItem::new(Line::from(Span::styled(
+        truncate_str(text, width.max(12)),
+        style,
+    )))
 }
 
 fn format_album_item<'a>(index: usize, album: &AlbumSummary, width: usize) -> ListItem<'a> {
