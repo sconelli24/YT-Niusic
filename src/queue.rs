@@ -114,6 +114,8 @@ impl PlaybackQueue {
         self.upcoming.clear();
         self.radio_continuation = None;
         self.radio_visitor_data = None;
+        // Una radio pendiente pertenece a la cola anterior; quien la pidió debe descartarla
+        self.radio_loading = false;
 
         let mut iter = tracks.into_iter().skip(idx);
         let first = match iter.next() {
@@ -283,11 +285,10 @@ impl PlaybackQueue {
     fn remember_id(&mut self, id: &str) {
         if self.recent_set.insert(id.to_string()) {
             self.recent_ids.push_back(id.to_string());
-            if self.recent_ids.len() > MAX_HISTORY {
-                if let Some(old) = self.recent_ids.pop_front() {
+            if self.recent_ids.len() > MAX_HISTORY
+                && let Some(old) = self.recent_ids.pop_front() {
                     self.recent_set.remove(&old);
                 }
-            }
         }
     }
 }

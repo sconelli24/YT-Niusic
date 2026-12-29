@@ -1,0 +1,41 @@
+name: Release
+
+# Publica yt-niusic.exe al subir un tag vX.Y.Z. El actualizador de la app busca ese nombre de archivo.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: El tag debe coincidir con la versión de Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "El tag $env:GITHUB_REF_NAME no coincide con la version $version de Cargo.toml"
+          }
+
+      - run: cargo test --locked --lib
+      - run: cargo build --locked --release
+
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: target/release/yt-niusic.exe
+
+      - name: Publicar
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME target/release/yt-niusic.exe `
+            --verify-tag --generate-notes --title "YT-Niusic $env:GITHUB_REF_NAME"

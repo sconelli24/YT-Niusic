@@ -4,12 +4,14 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use stream_download::http::reqwest as sd_reqwest;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/sconelli24/YT-Niusic/releases/latest";
 const EXPECTED_ASSET_NAME: &str = "yt-niusic.exe";
+const UPDATER_UA: &str = concat!("yt-niusic/", env!("CARGO_PKG_VERSION"));
 
 /// Información de una nueva versión disponible en GitHub Releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +19,8 @@ pub struct UpdateInfo {
     pub version: String,
     pub html_url: String,
     pub download_url: Option<String>,
+    /// SHA-256 (hex) que GitHub publica para el ejecutable.
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +39,9 @@ struct GithubRelease {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+    /// `sha256:<hex>`, calculado por GitHub al subir el archivo.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 /// Parsea una versión semántica simple `vX.Y.Z` o `X.Y.Z` (ignorando sufijos `-beta`/`+build`).
@@ -74,12 +81,17 @@ fn parse_update_from_release_json(current_version: &str, body: &str) -> Option<U
         return None;
     }
 
-    let download_url = release
+    let asset = release
         .assets
         .into_iter()
         .find(|a| a.name.eq_ignore_ascii_case(EXPECTED_ASSET_NAME))
-        .map(|a| a.browser_download_url)
-        .filter(|u| is_trusted_release_url(u));
+        .filter(|a| is_trusted_release_url(&a.browser_download_url));
+    let sha256 = asset
+        .as_ref()
+        .and_then(|a| a.digest.as_deref())
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(str::to_ascii_lowercase);
+    let download_url = asset.map(|a| a.browser_download_url);
 
     let version = release
         .tag_name
@@ -91,20 +103,17 @@ fn parse_update_from_release_json(current_version: &str, body: &str) -> Option<U
         version,
         html_url: release.html_url,
         download_url,
+        sha256,
     })
 }
 
 /// Consulta silenciosamente GitHub Releases en segundo plano al iniciar la app.
 /// Nunca bloquea ni falla ruidosamente si no hay internet.
 pub async fn check_for_updates() -> Option<UpdateInfo> {
-    let client = sd_reqwest::Client::builder()
-        .user_agent(format!("yt-niusic/{CURRENT_VERSION}"))
-        .timeout(Duration::from_secs(4))
-        .build()
-        .ok()?;
-
-    let resp = client
+    let resp = crate::http::client()
         .get(LATEST_RELEASE_API)
+        .timeout(Duration::from_secs(4))
+        .header(sd_reqwest::header::USER_AGENT, UPDATER_UA)
         .header(sd_reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
@@ -136,7 +145,10 @@ pub fn cleanup_previous_update_artifacts() {
 /// Descarga el nuevo `yt-niusic.exe` y reemplaza el binario actual de forma segura.
 /// En Windows un ejecutable en uso puede renombrarse a `.exe.old` mientras el nuevo ocupa su lugar.
 pub async fn download_and_install_update(info: &UpdateInfo) -> Result<String> {
-    let Some(download_url) = info.download_url.as_deref() else {
+    // Sin hash publicado no hay forma de verificar el binario: el usuario lo descarga a mano
+    let (Some(download_url), Some(expected_sha256)) =
+        (info.download_url.as_deref(), info.sha256.as_deref())
+    else {
         crate::browser_auth::open_url_in_default_browser(&info.html_url)?;
         return Ok(format!(
             "OPENED RELEASE v{} IN BROWSER",
@@ -148,16 +160,13 @@ pub async fn download_and_install_update(info: &UpdateInfo) -> Result<String> {
         return Err(anyhow!("URL de descarga no confiable"));
     }
 
-    let client = sd_reqwest::Client::builder()
-        .user_agent(format!("yt-niusic/{CURRENT_VERSION}"))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .context("No se pudo crear cliente HTTP para descargar la actualización")?;
-
-    let resp = client
+    let resp = crate::http::client()
         .get(download_url)
+        .timeout(Duration::from_secs(60))
+        .header(sd_reqwest::header::USER_AGENT, UPDATER_UA)
         .send()
         .await
+        .map_err(crate::http::redact)
         .context("Error al descargar el nuevo ejecutable desde GitHub")?;
 
     if !resp.status().is_success() {
@@ -170,14 +179,10 @@ pub async fn download_and_install_update(info: &UpdateInfo) -> Result<String> {
     let bytes = resp
         .bytes()
         .await
+        .map_err(crate::http::redact)
         .context("Error leyendo bytes de la actualización")?;
 
-    // Verificación mínima de integridad: binario PE de Windows comienza con "MZ" y tamaño razonable
-    if bytes.len() < 100_000 || !bytes.starts_with(b"MZ") {
-        return Err(anyhow!(
-            "El archivo descargado no parece ser un ejecutable válido de Windows"
-        ));
-    }
+    verify_executable(&bytes, expected_sha256)?;
 
     let current_exe =
         std::env::current_exe().context("No se pudo determinar la ruta del ejecutable actual")?;
@@ -187,6 +192,22 @@ pub async fn download_and_install_update(info: &UpdateInfo) -> Result<String> {
         "UPDATED TO v{} // RESTART YT-NIUSIC TO APPLY",
         info.version
     ))
+}
+
+fn verify_executable(bytes: &[u8], expected_sha256: &str) -> Result<()> {
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(anyhow!(
+            "El SHA-256 del archivo descargado no coincide con el publicado en GitHub"
+        ));
+    }
+    // Un binario PE de Windows comienza con "MZ"
+    if !bytes.starts_with(b"MZ") {
+        return Err(anyhow!(
+            "El archivo descargado no parece ser un ejecutable válido de Windows"
+        ));
+    }
+    Ok(())
 }
 
 fn replace_executable_atomic(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
@@ -251,7 +272,8 @@ mod tests {
                 },
                 {
                     "name": "yt-niusic.exe",
-                    "browser_download_url": "https://github.com/sconelli24/YT-Niusic/releases/download/v0.4.0/yt-niusic.exe"
+                    "browser_download_url": "https://github.com/sconelli24/YT-Niusic/releases/download/v0.4.0/yt-niusic.exe",
+                    "digest": "sha256:ABCDEF"
                 }
             ]
         }"#;
@@ -263,9 +285,23 @@ mod tests {
             Some("https://github.com/sconelli24/YT-Niusic/releases/download/v0.4.0/yt-niusic.exe")
         );
 
+        assert_eq!(info.sha256.as_deref(), Some("abcdef"));
+
         // No debe avisar si ya está en la misma versión o más nueva
         assert!(parse_update_from_release_json("0.4.0", json).is_none());
         assert!(parse_update_from_release_json("0.5.0", json).is_none());
+    }
+
+    #[test]
+    fn rejects_executables_that_do_not_match_the_published_hash() {
+        let exe = b"MZ fake executable";
+        let hash = format!("{:x}", Sha256::digest(exe));
+        assert!(verify_executable(exe, &hash).is_ok());
+        assert!(verify_executable(b"MZ tampered executable", &hash).is_err());
+
+        let not_exe = b"<html>";
+        let hash = format!("{:x}", Sha256::digest(not_exe));
+        assert!(verify_executable(not_exe, &hash).is_err());
     }
 
     #[test]

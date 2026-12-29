@@ -113,3 +113,25 @@ async fn ytm_live_search_radio_and_stream() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Una playlist pública de más de 100 canciones debe cargarse completa, no solo su primera página.
+#[tokio::test]
+#[ignore]
+async fn ytm_live_playlist_loads_every_page() {
+    let tmp = std::env::temp_dir().join("yt_niusic_playlist_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let client = YtmClient::new(&tmp).expect("init YtmClient");
+
+    let playlist = client
+        .get_playlist("PL5dDx681T4bR7ZF1IuWzOv1omlRbE7PiJ")
+        .await
+        .expect("get_playlist");
+    println!(
+        "Playlist: {} ({} tracks)",
+        playlist.summary.title,
+        playlist.tracks.len()
+    );
+    assert!(playlist.tracks.len() > 100, "should load past the first page");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
