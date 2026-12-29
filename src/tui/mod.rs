@@ -365,6 +365,7 @@ pub async fn run_tui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyCode;
     use ratatui::backend::TestBackend;
 
     /// Procesa eventos como lo hace `run_tui` hasta que se cumpla `done`.
@@ -418,6 +419,13 @@ mod tests {
         let media_keys = MediaKeysHandle::spawn(media_tx);
         let mut app = TuiApp::new(paths, settings, ytm, audio, media_keys, tx);
         app.screen = Screen::Main;
+
+        app.search_input = "previous search".into();
+        for c in "/tool".chars() {
+            app.handle_key(KeyCode::Char(c).into());
+        }
+        assert_eq!(app.search_input, "tool");
+        app.handle_key(KeyCode::Esc.into());
 
         let broken = Track {
             id: "00000000000".into(),

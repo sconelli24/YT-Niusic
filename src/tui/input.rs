@@ -241,6 +241,7 @@ impl TuiApp {
                     self.should_quit = true;
                 }
                 KeyCode::Char('/') | KeyCode::Char('s') => {
+                    self.search_input.clear();
                     self.input_mode = InputMode::Search;
                 }
                 KeyCode::Char('1') | KeyCode::F(1) => {
