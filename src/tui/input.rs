@@ -1,6 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::artist::{ArtistRow, artist_rows};
 use super::{AsyncEvent, FocusPane, InputMode, LibrarySection, Screen, Tab, TuiApp, error_text};
 use crate::media_keys::OsMediaEvent;
 use crate::ytm::LikeStatus;
@@ -19,6 +20,10 @@ impl TuiApp {
                 _ => self.library_tracks.len(),
             },
             Tab::Auth => 0,
+            Tab::Artists => match self.visible_artist() {
+                Some(artist) => artist_rows(artist).len(),
+                None => self.artists.len(),
+            },
         }
     }
 
@@ -98,6 +103,12 @@ impl TuiApp {
                         }
                     },
                     Tab::Auth => {}
+                    Tab::Artists if self.selected_artist.is_some() => self.activate_artist_row(idx),
+                    Tab::Artists => {
+                        if let Some(artist) = self.artists.get(idx) {
+                            self.open_artist(artist.id.clone());
+                        }
+                    }
                 }
             }
         }
@@ -112,6 +123,11 @@ impl TuiApp {
         };
         let track = if let Some(alb) = &self.selected_album {
             alb.tracks.get(idx).cloned()
+        } else if let Some(artist) = self.visible_artist() {
+            match artist_rows(artist).get(idx) {
+                Some(ArtistRow::Track(_, track)) => Some((*track).clone()),
+                _ => None,
+            }
         } else {
             match self.tab {
                 Tab::Songs => self.songs.get(idx).cloned(),
@@ -235,12 +251,15 @@ impl TuiApp {
                 KeyCode::Char(c) => self.cookie_input.push(c),
                 _ => {}
             },
+            InputMode::Help => self.input_mode = InputMode::Normal,
             InputMode::Normal => match key.code {
+                KeyCode::Char('?') => self.input_mode = InputMode::Help,
                 KeyCode::Char('q') => {
                     self.cancel_browser_login();
                     self.should_quit = true;
                 }
                 KeyCode::Char('/') | KeyCode::Char('s') => {
+                    self.search_input.clear();
                     self.input_mode = InputMode::Search;
                 }
                 KeyCode::Char('1') | KeyCode::F(1) => {
@@ -267,6 +286,13 @@ impl TuiApp {
                     self.selected_album = None;
                     self.focus = FocusPane::Catalog;
                 }
+                KeyCode::Char('5') | KeyCode::F(5) => {
+                    self.tab = Tab::Artists;
+                    self.selected_album = None;
+                    self.selected_artist = None;
+                    self.focus = FocusPane::Catalog;
+                    self.catalog_state.select(Some(0));
+                }
                 KeyCode::Tab => {
                     self.focus = match self.focus {
                         FocusPane::Catalog => FocusPane::Queue,
@@ -280,10 +306,7 @@ impl TuiApp {
                     if key.code == KeyCode::Esc && self.cancel_browser_login() {
                         return;
                     }
-                    if self.selected_album.is_some() {
-                        self.selected_album = None;
-                        self.catalog_state.select(Some(0));
-                    }
+                    self.go_back();
                 }
                 KeyCode::Char(' ') => self.handle_os_media(OsMediaEvent::Toggle),
                 KeyCode::Char('n') => self.handle_os_media(OsMediaEvent::Next),

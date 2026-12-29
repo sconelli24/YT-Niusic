@@ -139,6 +139,32 @@ async fn ytm_live_playlist_loads_every_page() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[tokio::test]
+#[ignore]
+async fn ytm_live_artist_page_lists_songs_and_albums() {
+    let tmp = std::env::temp_dir().join("yt_niusic_artist_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let client = YtmClient::new(&tmp).expect("init YtmClient");
+
+    let artists = client.search_artists("tool").await.expect("search_artists");
+    assert_eq!(artists[0].name, "TOOL");
+
+    let artist = client.get_artist(&artists[0].id).await.expect("get_artist");
+    println!(
+        "{}: {} top tracks, {} releases",
+        artist.name,
+        artist.top_tracks.len(),
+        artist.albums.len()
+    );
+    assert!(!artist.top_tracks.is_empty());
+    assert!(artist.albums.iter().any(|a| a.title == "Lateralus"));
+
+    let playlist_id = artist.songs_playlist_id.expect("songs playlist");
+    let songs = client.get_playlist(&playlist_id).await.expect("all songs");
+    println!("All songs: {}", songs.tracks.len());
+    assert!(songs.tracks.len() > artist.top_tracks.len());
+}
+
 /// Avisa si YouTube cambia su reproductor y deja de poder descifrarse el audio Premium.
 #[tokio::test]
 #[ignore]

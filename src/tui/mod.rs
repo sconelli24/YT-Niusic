@@ -2,11 +2,15 @@
 //!
 //! - `app`: acciones, tareas de red y ejecución de los efectos de reproducción.
 //! - `input`: teclado, mouse y teclas multimedia.
-//! - `render`: dibujo.
+//! - `render`: dibujo; `rows` arma las filas de las listas y `help`, los atajos.
+//! - `artist`: página de un artista.
 
 mod app;
+mod artist;
+mod help;
 mod input;
 mod render;
+mod rows;
 
 use std::collections::HashMap;
 use std::io;
@@ -34,8 +38,8 @@ use crate::queue::RadioSeed;
 use crate::security::cleanup_stale_auth_profiles;
 use crate::updater::{check_for_updates, cleanup_previous_update_artifacts, UpdateInfo};
 use crate::ytm::{
-    AlbumDetail, AlbumSummary, AuthStatus, LikeStatus, OAuthSession, PlaylistSummary, RadioPage,
-    ResolvedAudio, Track, YtmClient,
+    AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, AuthStatus, LikeStatus, OAuthSession,
+    PlaylistSummary, RadioPage, ResolvedAudio, Track, YtmClient,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,7 @@ enum Tab {
     Albums,
     Library,
     Auth,
+    Artists,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +69,7 @@ enum InputMode {
     Normal,
     Search,
     PasteCookie,
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +83,9 @@ enum LibrarySection {
 enum AsyncEvent {
     SongsLoaded(Result<Vec<Track>, String>),
     AlbumsLoaded(Result<Vec<AlbumSummary>, String>),
+    ArtistsLoaded(Result<Vec<ArtistSummary>, String>),
     AlbumDetailLoaded(Result<AlbumDetail, String>),
+    ArtistDetailLoaded(Result<ArtistDetail, String>),
     LibraryTracksLoaded(LibrarySection, Result<Vec<Track>, String>),
     LibraryAlbumsLoaded(Result<Vec<AlbumSummary>, String>),
     LibraryPlaylistsLoaded(Result<Vec<PlaylistSummary>, String>),
@@ -150,6 +158,8 @@ struct TuiApp {
 
     songs: Vec<Track>,
     albums: Vec<AlbumSummary>,
+    artists: Vec<ArtistSummary>,
+    selected_artist: Option<ArtistDetail>,
     selected_album: Option<AlbumDetail>,
     loading_album: bool,
 
@@ -239,6 +249,8 @@ impl TuiApp {
             searching: false,
             songs: Vec::new(),
             albums: Vec::new(),
+            artists: Vec::new(),
+            selected_artist: None,
             selected_album: None,
             loading_album: false,
             library_section: LibrarySection::History,
@@ -365,6 +377,7 @@ pub async fn run_tui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyCode;
     use ratatui::backend::TestBackend;
 
     /// Procesa eventos como lo hace `run_tui` hasta que se cumpla `done`.
@@ -395,11 +408,9 @@ mod tests {
             && app.player.position() > Duration::ZERO
     }
 
-    /// App completa como invitado, sin volumen. Requiere red y un dispositivo de audio.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore]
-    async fn live_app_skips_broken_tracks_and_changes_song() {
-        let dir = std::env::temp_dir().join("yt_niusic_live_app_test");
+    /// App completa como invitado y sin volumen, con sus datos en una carpeta temporal.
+    fn guest_app(name: &str) -> (TuiApp, mpsc::UnboundedReceiver<AsyncEvent>) {
+        let dir = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = AppPaths {
@@ -411,13 +422,100 @@ mod tests {
             autoplay_enabled: false,
         };
         let ytm = YtmClient::new(&dir).unwrap();
-        let songs = ytm.search_songs("Daft Punk").await.unwrap();
         let audio = AudioEngine::spawn(tokio::runtime::Handle::current(), 0.0).unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let (media_tx, _media_rx) = mpsc::unbounded_channel();
         let media_keys = MediaKeysHandle::spawn(media_tx);
         let mut app = TuiApp::new(paths, settings, ytm, audio, media_keys, tx);
         app.screen = Screen::Main;
+        (app, rx)
+    }
+
+    fn press(app: &mut TuiApp, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            app.handle_key(code.into());
+        }
+    }
+
+    fn screen_text(app: &mut TuiApp, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen = terminal.backend().to_string();
+        println!("{screen}");
+        screen
+    }
+
+    /// Requiere red y un dispositivo de audio.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn live_app_browses_an_artist() {
+        let (mut app, mut rx) = guest_app("yt_niusic_live_artist_test");
+        press(&mut app, "5/daft punk\n");
+        pump_until(&mut app, &mut rx, "artists", |a| !a.artists.is_empty()).await;
+        assert_eq!(app.artists[0].name, "Daft Punk");
+
+        press(&mut app, "\n");
+        pump_until(&mut app, &mut rx, "artist page", |a| {
+            a.visible_artist().is_some()
+        })
+        .await;
+        assert!(screen_text(&mut app, 140, 30).contains("ALL SONGS"));
+
+        // Fila 5: todas las canciones; fila 6: el primer disco
+        for row in [5, 6] {
+            app.catalog_state.select(Some(row));
+            press(&mut app, "\n");
+            pump_until(&mut app, &mut rx, "tracks", |a| a.selected_album.is_some()).await;
+            assert!(app.catalog_len() > 5);
+            press(&mut app, "\x1b");
+            assert_eq!(app.catalog_state.selected(), Some(row));
+        }
+
+        press(&mut app, "\x1b");
+        assert!(app.selected_artist.is_none());
+        assert_eq!(app.catalog_len(), app.artists.len());
+
+        press(&mut app, "\n");
+        pump_until(&mut app, &mut rx, "artist page", |a| {
+            a.visible_artist().is_some()
+        })
+        .await;
+        let first = app.selected_artist.as_ref().unwrap().top_tracks[0]
+            .id
+            .clone();
+        press(&mut app, "\n");
+        pump_until(&mut app, &mut rx, "top song", |a| playing(a, &first)).await;
+
+        // La calidad y los atajos básicos se ven también en ventanas chicas
+        for (width, height) in [(140, 30), (100, 28), (80, 24), (50, 16)] {
+            let screen = screen_text(&mut app, width, height);
+            assert!(screen.contains("kbps]"), "{width}x{height}");
+            assert!(screen.contains("[q] Quit"), "{width}x{height}");
+        }
+        press(&mut app, "?");
+        assert!(screen_text(&mut app, 80, 24).contains("Albums / playlists"));
+        screen_text(&mut app, 20, 6);
+        press(&mut app, "q");
+        assert!(!app.should_quit && app.input_mode == InputMode::Normal);
+        app.audio.stop();
+    }
+
+    /// Requiere red y un dispositivo de audio.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn live_app_skips_broken_tracks_and_changes_song() {
+        let (mut app, mut rx) = guest_app("yt_niusic_live_app_test");
+        let songs = app.ytm.search_songs("Daft Punk").await.unwrap();
+
+        app.search_input = "previous search".into();
+        press(&mut app, "/tool");
+        assert_eq!(app.search_input, "tool");
+        press(&mut app, "\x1b");
 
         let broken = Track {
             id: "00000000000".into(),
@@ -441,13 +539,7 @@ mod tests {
         })
         .await;
 
-        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
-        let screen = terminal.backend().to_string();
-        println!("{screen}");
-        assert!(screen.contains("PLAYING"));
-
+        assert!(screen_text(&mut app, 140, 30).contains("PLAYING"));
         app.audio.stop();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,7 @@ Reproductor de consola (TUI) ultraliviano y retro (**Amber Monochrome Console**)
 ## Funcionalidades
 
 - **Estética Amber Monochrome Console**: interfaz de terminal en negro obsidiana (`#110D08`) y ámbar cálido (`#FFB02E`), ultraliviana (~10–20 MB de RAM).
-- **Buscador de canciones y álbumes**: resultados directos de YouTube Music con vista completa de pistas de cada álbum.
+- **Buscador de canciones, álbumes y artistas**: resultados directos de YouTube Music con vista completa de pistas de cada álbum. Cada artista muestra sus canciones más escuchadas, el acceso a todas ellas y su discografía completa.
 - **Biblioteca completa**: historial, Me gusta, álbumes y playlists guardadas. Las playlists y tus Me gusta se reproducen en orden y, al terminar, siguen con la radio.
 - **Reproducción continua**: si una canción no está disponible, salta a la siguiente; tras 3 fallos seguidos se detiene y muestra el motivo.
 - **Radio / Autoplay infinito de Google**: al reproducir cualquier canción o álbum, carga automáticamente la cola *"A continuación"* generada por Google y la recarga de forma indefinida cuando quedan 3 pistas o menos.
@@ -40,10 +40,11 @@ cargo build --release
 
 ## Atajos de teclado
 
-- `/` o `s`: buscar canciones o álbumes (`Enter` ejecuta, `Esc` sale)
-- `1`–`4` (o `F1`–`F4`): cambiar entre `SONGS`, `ALBUMS`, `LIBRARY` y `AUTH`
+- `/` o `s`: buscar canciones, álbumes o artistas (`Enter` ejecuta, `Esc` sale)
+- `1`–`5` (o `F1`–`F5`): cambiar entre `SONGS`, `ALBUMS`, `LIBRARY`, `AUTH` y `ARTISTS`
+- `?`: ver todos los atajos (la línea inferior muestra los útiles en cada pantalla)
 - `Tab`: alternar foco entre el catálogo y la cola `UP NEXT`
-- `↑/↓` o `j/k` + `Enter`: navegar y reproducir (`Esc`/`Backspace` vuelve desde un álbum)
+- `↑/↓` o `j/k` + `Enter`: navegar y reproducir (`Esc`/`Backspace` vuelve desde un álbum o un artista)
 - `Espacio`: Play / Pausa · `n`/`p`: Siguiente / Anterior · `←`/`→`: Seek ±10s · `+`/`-`: Volumen
 - `f` / `L`: alternar Me gusta (Like) · `D`: alternar No me gusta (Dislike)
 - `a`: toggle Autoplay (Google Radio) · `e`: agregar a la cola · `q`: salir
