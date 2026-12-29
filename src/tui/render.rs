@@ -3,21 +3,22 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::artist::{ArtistRow, artist_rows};
+use super::rows::{Row, join_label, list_items};
 use super::{FocusPane, InputMode, LibrarySection, Screen, Tab, TuiApp};
 use crate::audio::PlaybackStatus;
 use crate::security::ENCRYPTED_SESSION_FILE;
 use crate::updater::CURRENT_VERSION;
-use crate::ytm::{AlbumSummary, LikeStatus, PlaylistSummary, Track};
+use crate::ytm::{AlbumSummary, LikeStatus, Track};
 
 // === Paleta Amber Monochrome Console (24-bit RGB) ===
 const BG_OBSIDIAN: Color = Color::Rgb(17, 13, 8);
-const BG_PANEL: Color = Color::Rgb(22, 16, 10);
-const AMBER_BRIGHT: Color = Color::Rgb(255, 212, 120);
-const AMBER_MAIN: Color = Color::Rgb(255, 176, 46);
-const AMBER_DIM: Color = Color::Rgb(176, 124, 48);
+pub(super) const BG_PANEL: Color = Color::Rgb(22, 16, 10);
+pub(super) const AMBER_BRIGHT: Color = Color::Rgb(255, 212, 120);
+pub(super) const AMBER_MAIN: Color = Color::Rgb(255, 176, 46);
+pub(super) const AMBER_DIM: Color = Color::Rgb(176, 124, 48);
 const BRONZE: Color = Color::Rgb(110, 75, 26);
 const AMBER_ALERT: Color = Color::Rgb(255, 96, 56);
 
@@ -39,7 +40,8 @@ impl TuiApp {
             .constraints([
                 Constraint::Length(4), // Top console bar
                 Constraint::Min(8),    // Main catalog + radio queue
-                Constraint::Length(5), // Bottom audio deck bar
+                Constraint::Length(4), // Bottom audio deck bar
+                Constraint::Length(1), // Contextual shortcuts
             ])
             .split(area);
 
@@ -53,6 +55,10 @@ impl TuiApp {
         self.draw_catalog(frame, body[0]);
         self.draw_queue(frame, body[1]);
         self.draw_player(frame, chunks[2]);
+        self.draw_help_line(frame, chunks[3]);
+        if self.input_mode == InputMode::Help {
+            self.draw_help_popup(frame, area);
+        }
     }
 
     fn draw_login_screen(&self, frame: &mut Frame, area: Rect) {
@@ -319,150 +325,81 @@ impl TuiApp {
             return;
         }
 
-        let current_id = self.player.queue().current().map(|t| t.id.as_str());
-        let inner_width = area.width.saturating_sub(4) as usize;
+        let width = area.width.saturating_sub(4) as usize;
+        let hint = |text: &str| {
+            vec![ListItem::new(Line::from(Span::styled(
+                format!(" > {text}"),
+                Style::default().fg(AMBER_DIM),
+            )))]
+        };
 
         let items: Vec<ListItem> = if let Some(alb) = &self.selected_album {
-            alb.tracks
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    format_track_item(
-                        i + 1,
-                        t,
-                        current_id == Some(t.id.as_str()),
-                        self.track_ratings.get(&t.id).copied(),
-                        inner_width,
-                    )
+            self.track_items(&alb.tracks, width)
+        } else if let Some(artist) = self.visible_artist() {
+            let rows: Vec<Row> = artist_rows(artist)
+                .into_iter()
+                .map(|row| match row {
+                    ArtistRow::Track(i, t) => self.track_row(i, t),
+                    ArtistRow::AllSongs(_) => Row {
+                        main: "ALL SONGS",
+                        ..Row::default()
+                    },
+                    ArtistRow::Album(i, a) => album_row(i, a, &a.album_type),
                 })
-                .collect()
+                .collect();
+            list_items(&rows, width)
         } else {
             match self.tab {
-                Tab::Songs => {
-                    if self.songs.is_empty() {
-                        vec![ListItem::new(Line::from(Span::styled(
-                            " > Press '/' to search songs, albums or artists, Enter to play.",
-                            Style::default().fg(AMBER_DIM),
-                        )))]
-                    } else {
-                        self.songs
+                Tab::Songs if self.songs.is_empty() => {
+                    hint("Press '/' to search songs, albums or artists, Enter to play.")
+                }
+                Tab::Songs => self.track_items(&self.songs, width),
+                Tab::Albums if self.albums.is_empty() => hint("Search above to browse albums."),
+                Tab::Albums => album_items(&self.albums, width),
+                Tab::Library if !self.auth_status.has_cookie => {
+                    hint("Press '4' to link your Google account (DPAPI encrypted).")
+                }
+                Tab::Library if self.loading_library => {
+                    hint("Loading your YouTube Music library...")
+                }
+                Tab::Library => match self.library_section {
+                    LibrarySection::SavedAlbums => album_items(&self.library_albums, width),
+                    LibrarySection::Playlists => {
+                        let rows: Vec<Row> = self
+                            .library_playlists
                             .iter()
                             .enumerate()
-                            .map(|(i, t)| {
-                                format_track_item(
-                                    i + 1,
-                                    t,
-                                    current_id == Some(t.id.as_str()),
-                                    self.track_ratings.get(&t.id).copied(),
-                                    inner_width,
-                                )
+                            .map(|(i, p)| Row {
+                                index: Some(i + 1),
+                                main: &p.title,
+                                detail: &p.owner,
+                                right: p
+                                    .track_count
+                                    .map(|n| format!("{n} tracks"))
+                                    .unwrap_or_default(),
+                                ..Row::default()
                             })
-                            .collect()
+                            .collect();
+                        list_items(&rows, width)
                     }
-                }
-                Tab::Albums => {
-                    if self.albums.is_empty() {
-                        vec![ListItem::new(Line::from(Span::styled(
-                            " > Search above to browse albums.",
-                            Style::default().fg(AMBER_DIM),
-                        )))]
-                    } else {
-                        self.albums
-                            .iter()
-                            .enumerate()
-                            .map(|(i, a)| format_album_item(i + 1, a, inner_width))
-                            .collect()
+                    LibrarySection::History | LibrarySection::Liked => {
+                        self.track_items(&self.library_tracks, width)
                     }
-                }
-                Tab::Library => {
-                    if !self.auth_status.has_cookie {
-                        vec![ListItem::new(Line::from(Span::styled(
-                            " > Press '4' to link your Google account (DPAPI encrypted).",
-                            Style::default().fg(AMBER_DIM),
-                        )))]
-                    } else if self.loading_library {
-                        vec![ListItem::new(Line::from(Span::styled(
-                            " > Loading your YouTube Music library...",
-                            Style::default().fg(AMBER_DIM),
-                        )))]
-                    } else if self.library_section == LibrarySection::SavedAlbums {
-                        self.library_albums
-                            .iter()
-                            .enumerate()
-                            .map(|(i, a)| format_album_item(i + 1, a, inner_width))
-                            .collect()
-                    } else if self.library_section == LibrarySection::Playlists {
-                        self.library_playlists
-                            .iter()
-                            .enumerate()
-                            .map(|(i, p)| format_playlist_item(i + 1, p, inner_width))
-                            .collect()
-                    } else {
-                        self.library_tracks
-                            .iter()
-                            .enumerate()
-                            .map(|(i, t)| {
-                                format_track_item(
-                                    i + 1,
-                                    t,
-                                    current_id == Some(t.id.as_str()),
-                                    self.track_ratings.get(&t.id).copied(),
-                                    inner_width,
-                                )
-                            })
-                            .collect()
-                    }
-                }
+                },
                 Tab::Auth => Vec::new(),
+                Tab::Artists if self.artists.is_empty() => hint("Press '/' to search artists."),
                 Tab::Artists => {
-                    if let Some(artist) = self.visible_artist() {
-                        artist_rows(artist)
-                            .into_iter()
-                            .map(|row| match row {
-                                ArtistRow::Track(i, t) => format_track_item(
-                                    i,
-                                    t,
-                                    current_id == Some(t.id.as_str()),
-                                    self.track_ratings.get(&t.id).copied(),
-                                    inner_width,
-                                ),
-                                ArtistRow::AllSongs(_) => text_item(
-                                    "   » ALL SONGS",
-                                    inner_width,
-                                    Style::default()
-                                        .fg(AMBER_BRIGHT)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                ArtistRow::Album(i, a) => {
-                                    let year =
-                                        a.year.map(|y| format!("{y}, ")).unwrap_or_default();
-                                    text_item(
-                                        &format!("  {i:02} {} ({year}{})", a.title, a.album_type),
-                                        inner_width,
-                                        Style::default().fg(AMBER_MAIN),
-                                    )
-                                }
-                            })
-                            .collect()
-                    } else if self.artists.is_empty() {
-                        vec![text_item(
-                            " > Press '/' to search artists.",
-                            inner_width,
-                            Style::default().fg(AMBER_DIM),
-                        )]
-                    } else {
-                        self.artists
-                            .iter()
-                            .enumerate()
-                            .map(|(i, a)| {
-                                text_item(
-                                    &format!("  {:02} {}", i + 1, a.name),
-                                    inner_width,
-                                    Style::default().fg(AMBER_MAIN),
-                                )
-                            })
-                            .collect()
-                    }
+                    let rows: Vec<Row> = self
+                        .artists
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| Row {
+                            index: Some(i + 1),
+                            main: &a.name,
+                            ..Row::default()
+                        })
+                        .collect();
+                    list_items(&rows, width)
                 }
             }
         };
@@ -475,6 +412,25 @@ impl TuiApp {
         );
 
         frame.render_stateful_widget(list, area, &mut self.catalog_state);
+    }
+
+    fn track_row<'a>(&self, index: usize, track: &'a Track) -> Row<'a> {
+        let playing = self
+            .player
+            .queue()
+            .current()
+            .is_some_and(|t| t.id == track.id);
+        let rating = self.track_ratings.get(&track.id).copied();
+        Row::track(index, track, playing, rating)
+    }
+
+    fn track_items(&self, tracks: &[Track], width: usize) -> Vec<ListItem<'static>> {
+        let rows: Vec<Row> = tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| self.track_row(i + 1, t))
+            .collect();
+        list_items(&rows, width)
     }
 
     fn draw_auth_panel(&self, frame: &mut Frame, area: Rect, block: Block<'_>) {
@@ -632,20 +588,13 @@ impl TuiApp {
                 Style::default().fg(AMBER_DIM),
             )))]
         } else {
-            queue
+            let rows: Vec<Row> = queue
                 .upcoming()
                 .iter()
                 .enumerate()
-                .map(|(i, t)| {
-                    format_track_item(
-                        i + 1,
-                        t,
-                        false,
-                        self.track_ratings.get(&t.id).copied(),
-                        inner_width,
-                    )
-                })
-                .collect()
+                .map(|(i, t)| Row::track(i + 1, t, false, self.track_ratings.get(&t.id).copied()))
+                .collect();
+            list_items(&rows, inner_width)
         };
 
         let list = List::new(items).block(block).highlight_style(
@@ -672,8 +621,13 @@ impl TuiApp {
             PlaybackStatus::Idle => "IDLE",
         };
 
+        let width = area.width.saturating_sub(2) as usize;
         let track_line = if let Some(t) = self.player.queue().current() {
-            let codec = self.player.codec_label().unwrap_or("AAC");
+            let quality = self
+                .player
+                .codec_label()
+                .map(|codec| format!(" [{codec}] "))
+                .unwrap_or_default();
             let mut spans = vec![Span::styled(
                 format!(" {state_label} "),
                 Style::default()
@@ -703,20 +657,17 @@ impl TuiApp {
                     None => {}
                 }
             }
+            let used: usize = spans.iter().map(Span::width).sum();
+            let label_width = width.saturating_sub(used + quality.width());
+            let (title, artist) = join_label(&t.title, &t.artist, label_width);
             spans.push(Span::styled(
-                format!("{} ", t.title),
+                title,
                 Style::default()
                     .fg(AMBER_BRIGHT)
                     .add_modifier(Modifier::BOLD),
             ));
-            spans.push(Span::styled(
-                format!("— {}  ", t.artist),
-                Style::default().fg(AMBER_MAIN),
-            ));
-            spans.push(Span::styled(
-                format!("[{codec}]"),
-                Style::default().fg(AMBER_DIM),
-            ));
+            spans.push(Span::styled(artist, Style::default().fg(AMBER_MAIN)));
+            spans.push(Span::styled(quality, Style::default().fg(AMBER_DIM)));
             Line::from(spans)
         } else {
             Line::from(Span::styled(
@@ -733,168 +684,60 @@ impl TuiApp {
             0.0
         };
 
-        let bar_w = (area.width as usize).saturating_sub(54).clamp(12, 40);
-        let filled = ((bar_w as f64) * ratio).round() as usize;
-        let prog_bar = format!(
-            "[{}{}]",
-            "■".repeat(filled.min(bar_w)),
-            "─".repeat(bar_w.saturating_sub(filled))
-        );
-
+        let elapsed = format!(" {} ", format_secs(cur_s as u32));
+        let total = if total_s > 0 {
+            format!(" {}   ", format_secs(total_s as u32))
+        } else {
+            " --:--   ".to_string()
+        };
         let vol_blocks = 8usize;
         let vol_filled = ((vol_blocks as f32) * self.settings.volume).round() as usize;
-        let vol_bar = format!(
-            "[{}{}] {:>3}%",
+        let volume = format!(
+            "[{}{}] {:>3}% ",
             "■".repeat(vol_filled.min(vol_blocks)),
             "─".repeat(vol_blocks.saturating_sub(vol_filled)),
             (self.settings.volume * 100.0).round() as u32
         );
 
+        // La barra ocupa todo lo que dejan libre los tiempos y el volumen
+        let around = elapsed.width() + total.width() + "VOL ".len() + volume.width();
+        let bar_w = width.saturating_sub(around);
+        let filled = ((bar_w as f64) * ratio).round() as usize;
+
         let bar_line = Line::from(vec![
-            Span::styled(
-                format!(" {} ", format_secs(cur_s as u32)),
-                Style::default().fg(AMBER_BRIGHT),
-            ),
-            Span::styled(prog_bar, Style::default().fg(AMBER_MAIN)),
-            Span::styled(
-                format!(
-                    " {}   ",
-                    if total_s > 0 {
-                        format_secs(total_s as u32)
-                    } else {
-                        "--:--".to_string()
-                    }
-                ),
-                Style::default().fg(AMBER_DIM),
-            ),
+            Span::styled(elapsed, Style::default().fg(AMBER_BRIGHT)),
+            Span::styled("━".repeat(filled), Style::default().fg(AMBER_MAIN)),
+            Span::styled("─".repeat(bar_w - filled), Style::default().fg(BRONZE)),
+            Span::styled(total, Style::default().fg(AMBER_DIM)),
             Span::styled("VOL ", Style::default().fg(AMBER_DIM)),
-            Span::styled(vol_bar, Style::default().fg(AMBER_MAIN)),
+            Span::styled(volume, Style::default().fg(AMBER_MAIN)),
         ]);
 
-        let help_line = Line::from(Span::styled(
-            " [/]Find [1-5]Tabs [Tab]Pane [Enter]Play [Space]Pause [n/p]Next/Prev [←/→]Seek [+/-]Vol [f/L]Like [D]Dislike [a]Autoplay [e]Queue [q]Quit",
-            Style::default().fg(BRONZE),
-        ));
-
-        let p = Paragraph::new(vec![track_line, bar_line, help_line]).block(block);
+        let p = Paragraph::new(vec![track_line, bar_line]).block(block);
         frame.render_widget(p, area);
     }
 }
 
-fn format_track_line(
-    index: usize,
-    track: &Track,
-    is_playing: bool,
-    rating: Option<LikeStatus>,
-    width: usize,
-) -> String {
-    let dur = track
-        .duration_secs
-        .map(format_secs)
-        .unwrap_or_else(|| "--:--".to_string());
-    let prefix = if is_playing {
-        format!("▶ {:02} ", index)
-    } else {
-        format!("  {:02} ", index)
-    };
-    let marker = match rating {
-        Some(LikeStatus::Like) => "♥ ",
-        Some(LikeStatus::Dislike) => "✕ ",
-        _ => "",
-    };
-    let label = format!("{} — {}", track.title, track.artist);
-    let fixed_cols = prefix.width() + marker.width() + dur.width() + 2;
-    let max_label = width.saturating_sub(fixed_cols).max(10);
-    let truncated = truncate_str(&label, max_label);
-    let pad = max_label.saturating_sub(truncated.width());
-    format!("{prefix}{marker}{truncated}{} {dur}", " ".repeat(pad))
-}
-
-fn format_track_item<'a>(
-    index: usize,
-    track: &Track,
-    is_playing: bool,
-    rating: Option<LikeStatus>,
-    width: usize,
-) -> ListItem<'a> {
-    let line_str = format_track_line(index, track, is_playing, rating, width);
-
-    let style = if is_playing {
-        Style::default()
-            .fg(AMBER_BRIGHT)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(AMBER_MAIN)
-    };
-    ListItem::new(Line::from(Span::styled(line_str, style)))
-}
-
-fn text_item(text: &str, width: usize, style: Style) -> ListItem<'static> {
-    ListItem::new(Line::from(Span::styled(
-        truncate_str(text, width.max(12)),
-        style,
-    )))
-}
-
-fn format_album_item<'a>(index: usize, album: &AlbumSummary, width: usize) -> ListItem<'a> {
-    let yr = album
-        .year
-        .map(|y| y.to_string())
-        .unwrap_or_else(|| "----".to_string());
-    let label = format!("  {:02} {} — {} ({})", index, album.title, album.artist, yr);
-    let truncated = truncate_str(&label, width.max(12));
-    ListItem::new(Line::from(Span::styled(
-        truncated,
-        Style::default().fg(AMBER_MAIN),
-    )))
-}
-
-fn format_playlist_item<'a>(
-    index: usize,
-    playlist: &PlaylistSummary,
-    width: usize,
-) -> ListItem<'a> {
-    let count = playlist
-        .track_count
-        .map(|n| format!(" ({n} tracks)"))
-        .unwrap_or_default();
-    let label = format!(
-        "  {index:02} {} — {}{count}",
-        playlist.title, playlist.owner
-    );
-    ListItem::new(Line::from(Span::styled(
-        truncate_str(&label, width.max(12)),
-        Style::default().fg(AMBER_MAIN),
-    )))
-}
-
-fn truncate_str(s: &str, max_cols: usize) -> String {
-    if s.width() <= max_cols {
-        return s.to_string();
+fn album_row<'a>(index: usize, album: &'a AlbumSummary, detail: &'a str) -> Row<'a> {
+    Row {
+        index: Some(index),
+        main: &album.title,
+        detail,
+        right: album.year.map(|y| y.to_string()).unwrap_or_default(),
+        ..Row::default()
     }
-    if max_cols == 0 {
-        return String::new();
-    }
-    if max_cols == 1 {
-        return "…".to_string();
-    }
-
-    let budget = max_cols - 1;
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if used + cw > budget {
-            break;
-        }
-        out.push(ch);
-        used += cw;
-    }
-    out.push('…');
-    out
 }
 
-fn format_secs(total: u32) -> String {
+fn album_items(albums: &[AlbumSummary], width: usize) -> Vec<ListItem<'static>> {
+    let rows: Vec<Row> = albums
+        .iter()
+        .enumerate()
+        .map(|(i, a)| album_row(i + 1, a, &a.artist))
+        .collect();
+    list_items(&rows, width)
+}
+
+pub(super) fn format_secs(total: u32) -> String {
     let h = total / 3600;
     let m = (total % 3600) / 60;
     let s = total % 60;
@@ -902,56 +745,5 @@ fn format_secs(total: u32) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m:02}:{s:02}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_track(title: &str, artist: &str, secs: u32) -> Track {
-        Track {
-            id: "test_id".to_string(),
-            title: title.to_string(),
-            artist: artist.to_string(),
-            album: None,
-            duration_secs: Some(secs),
-            cover_url: None,
-        }
-    }
-
-    #[test]
-    fn cjk_and_fullwidth_tracks_align_duration_to_same_column_as_ascii() {
-        let width = 76usize;
-        let ascii = sample_track("Obsessed", "Ayumu Imazu", 245);
-        let jp_short = sample_track("絆ノ奇跡", "THE FIRST TAKE", 284);
-        let jp_long = sample_track(
-            "【Cover】シルシ／LiSA Covered by ハコニワリリィ",
-            "MARUMOCHI from HoneyWorks",
-            312,
-        );
-
-        let line_ascii = format_track_line(13, &ascii, false, None, width);
-        let line_jp_short = format_track_line(5, &jp_short, false, Some(LikeStatus::Like), width);
-        let line_jp_long = format_track_line(25, &jp_long, false, None, width);
-
-        assert_eq!(line_ascii.width(), width - 1);
-        assert_eq!(line_jp_short.width(), width - 1);
-        assert_eq!(line_jp_long.width(), width - 1);
-        assert!(line_ascii.ends_with(" 04:05"));
-        assert!(line_jp_short.ends_with(" 04:44"));
-        assert!(line_jp_long.ends_with(" 05:12"));
-        assert!(line_jp_long.contains('…'));
-    }
-
-    #[test]
-    fn truncate_str_respects_display_columns() {
-        // Each Japanese char is 2 columns: "幾田りら" = 8 cols
-        assert_eq!(truncate_str("幾田りら", 8), "幾田りら");
-        let t = truncate_str("幾田りら - スパークル", 8);
-        assert!(t.width() <= 8);
-        assert!(t.ends_with('…'));
-        assert_eq!(truncate_str("幾田りら", 1), "…");
-        assert_eq!(truncate_str("幾田りら", 0), "");
     }
 }

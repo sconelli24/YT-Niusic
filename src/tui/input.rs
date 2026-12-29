@@ -251,7 +251,9 @@ impl TuiApp {
                 KeyCode::Char(c) => self.cookie_input.push(c),
                 _ => {}
             },
+            InputMode::Help => self.input_mode = InputMode::Normal,
             InputMode::Normal => match key.code {
+                KeyCode::Char('?') => self.input_mode = InputMode::Help,
                 KeyCode::Char('q') => {
                     self.cancel_browser_login();
                     self.should_quit = true;

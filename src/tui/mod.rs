@@ -2,12 +2,15 @@
 //!
 //! - `app`: acciones, tareas de red y ejecución de los efectos de reproducción.
 //! - `input`: teclado, mouse y teclas multimedia.
-//! - `render`: dibujo.
+//! - `render`: dibujo; `rows` arma las filas de las listas y `help`, los atajos.
+//! - `artist`: página de un artista.
 
 mod app;
 mod artist;
+mod help;
 mod input;
 mod render;
+mod rows;
 
 use std::collections::HashMap;
 use std::io;
@@ -66,6 +69,7 @@ enum InputMode {
     Normal,
     Search,
     PasteCookie,
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,8 +442,8 @@ mod tests {
         }
     }
 
-    fn screen_text(app: &mut TuiApp) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    fn screen_text(app: &mut TuiApp, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let screen = terminal.backend().to_string();
         println!("{screen}");
@@ -460,7 +464,7 @@ mod tests {
             a.visible_artist().is_some()
         })
         .await;
-        assert!(screen_text(&mut app).contains("ALL SONGS"));
+        assert!(screen_text(&mut app, 140, 30).contains("ALL SONGS"));
 
         // Fila 5: todas las canciones; fila 6: el primer disco
         for row in [5, 6] {
@@ -486,6 +490,18 @@ mod tests {
             .clone();
         press(&mut app, "\n");
         pump_until(&mut app, &mut rx, "top song", |a| playing(a, &first)).await;
+
+        // La calidad y los atajos básicos se ven también en ventanas chicas
+        for (width, height) in [(140, 30), (100, 28), (80, 24), (50, 16)] {
+            let screen = screen_text(&mut app, width, height);
+            assert!(screen.contains("kbps]"), "{width}x{height}");
+            assert!(screen.contains("[q] Quit"), "{width}x{height}");
+        }
+        press(&mut app, "?");
+        assert!(screen_text(&mut app, 80, 24).contains("Albums / playlists"));
+        screen_text(&mut app, 20, 6);
+        press(&mut app, "q");
+        assert!(!app.should_quit && app.input_mode == InputMode::Normal);
         app.audio.stop();
     }
 
@@ -523,7 +539,7 @@ mod tests {
         })
         .await;
 
-        assert!(screen_text(&mut app).contains("PLAYING"));
+        assert!(screen_text(&mut app, 140, 30).contains("PLAYING"));
         app.audio.stop();
     }
 }
