@@ -17,7 +17,7 @@ Reproductor de consola (TUI) ultraliviano y retro (**Amber Monochrome Console**)
 - **Me gusta / No me gusta sincronizados**: visualiza si la canción actual tiene Like o Dislike y califícala en tiempo real con `f`/`L` o `D` directamente contra tu cuenta de YouTube Music.
 - **Inicio de sesión directo con Google + cifrado Windows DPAPI**: al abrir la app sin sesión, puedes iniciar sesión directamente en la página oficial de Google (ventana aislada de Edge/Chrome con soporte completo de 2FA/Passkeys). La sesión se captura automáticamente, se cifra con Windows DPAPI y persiste en el dispositivo para no volver a pedir credenciales al reabrir.
 - **Actualizador automático integrado**: al iniciar, comprueba en segundo plano si existe una nueva versión en GitHub Releases y permite actualizar `yt-niusic.exe` presionando `u` directamente desde la app. Antes de instalar verifica que el SHA-256 coincida con el publicado por GitHub.
-- **Audio eficiente y de alta calidad**: selecciona el stream AAC/M4A de mayor bitrate disponible sin sesión (unos 128 kbps; el de 256 kbps de Premium no está disponible por ahora) usando streaming por bloques `Range` de 512 KB, *prefetch* de la siguiente canción y normalización de sonoridad automática.
+- **Audio eficiente y de alta calidad**: selecciona el stream AAC/M4A de mayor bitrate disponible (256 kbps si inicias sesión con una cuenta Premium; si no, unos 128 kbps) usando streaming por bloques `Range` de 512 KB, *prefetch* de la siguiente canción y normalización de sonoridad automática.
 
 ## Privacidad y seguridad de tu cuenta
 

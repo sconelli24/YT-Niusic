@@ -4823,6 +4823,7 @@ dependencies = [
  "ratatui",
  "rfd",
  "rodio",
+ "rquickjs",
  "rustypipe",
  "serde",
  "serde_json",

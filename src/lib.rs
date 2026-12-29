@@ -5,6 +5,7 @@ pub mod http;
 pub mod logging;
 pub mod media_keys;
 pub mod playback;
+pub mod player_js;
 pub mod queue;
 pub mod security;
 pub mod tui;
