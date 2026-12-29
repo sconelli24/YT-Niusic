@@ -1,3 +1,5 @@
+mod premium;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,6 +19,7 @@ use sha1::{Digest, Sha1};
 use stream_download::http::reqwest as sd_reqwest;
 use zeroize::Zeroizing;
 
+use self::premium::PremiumState;
 use crate::security::{
     filter_minimal_ytm_cookies, secure_delete_file, CookieFilterStats, EncryptedCacheStorage,
 };
@@ -135,6 +138,7 @@ pub struct YtmClient {
     storage: EncryptedCacheStorage,
     /// Último identificador de visitante con el que YouTube entregó un stream completo.
     working_visitor: Arc<Mutex<Option<String>>>,
+    premium: Arc<PremiumState>,
 }
 
 impl YtmClient {
@@ -152,6 +156,7 @@ impl YtmClient {
             rp,
             storage,
             working_visitor: Arc::default(),
+            premium: Arc::default(),
         })
     }
 
@@ -208,6 +213,7 @@ impl YtmClient {
             )
         })?;
 
+        self.premium.reset();
         Ok(stats)
     }
 
@@ -452,11 +458,18 @@ impl YtmClient {
     /// Prioriza clientes de alta fiabilidad sin corte de 1 MB (primero `VISIONOS` nativo y luego respaldos
     /// de RustyPipe), verificando tanto el inicio del stream como un bloque posterior a 1 MB antes de reproducir.
     ///
-    /// No obtiene el stream Premium de 256 kbps: solo lo entregan clientes con sesión cuyo reproductor
-    /// RustyPipe 0.11.4 ya no logra descifrar ("could not extract sig fn name").
+    /// Con una cuenta Premium usa el stream de 256 kbps; lo demás queda como respaldo.
     pub async fn resolve_audio_stream(&self, video_id: &str) -> Result<ResolvedAudio> {
         // 1) Cliente nativo VISIONOS: entrega streams AAC/M4A directos completos sin corte 403 al 1 MB (~50s).
-        let main_err = match self.resolve_visionos_stream(video_id).await {
+        //    Se resuelve a la vez que el Premium para que buscarlo no demore a quien no lo tiene.
+        let client = self.clone();
+        let id = video_id.to_string();
+        let standard = tokio::spawn(async move { client.resolve_visionos_stream(&id).await });
+        if let Some(premium) = self.premium_stream(video_id).await {
+            standard.abort();
+            return Ok(premium);
+        }
+        let main_err = match standard.await? {
             Ok(resolved) => return Ok(resolved),
             Err(e) => e,
         };
@@ -1057,18 +1070,24 @@ async fn resolve_via_visionos(video_id: &str, visitor_data: Option<&str>) -> Res
         return Err(anyhow!("VISIONOS no reproducible: {reason}"));
     }
 
-    let formats = json["streamingData"]["adaptiveFormats"]
-        .as_array()
-        .ok_or_else(|| anyhow!("VISIONOS sin adaptiveFormats"))?;
+    let best = best_aac_format(&json, |f| f["url"].as_str().is_some_and(|u| !u.is_empty()))
+        .ok_or_else(|| anyhow!("VISIONOS sin stream AAC/M4A compatible"))?;
+    let url = best["url"].as_str().unwrap_or_default().to_string();
+    Ok(resolved_from_format(&json, best, url, VISIONOS_UA))
+}
 
-    let best = formats
+/// Mejor formato AAC sin DRM de una respuesta `player`, entre los que cumplen `usable`.
+fn best_aac_format(
+    json: &serde_json::Value,
+    usable: impl Fn(&serde_json::Value) -> bool,
+) -> Option<&serde_json::Value> {
+    json["streamingData"]["adaptiveFormats"]
+        .as_array()?
         .iter()
         .filter(|f| {
             let mime = f["mimeType"].as_str().unwrap_or("");
             let is_mp4_audio = mime.starts_with("audio/mp4") && mime.contains("mp4a");
-            let has_url = f["url"].as_str().map(|u| !u.is_empty()).unwrap_or(false);
-            let is_drm = f["drmFamilies"].is_array();
-            is_mp4_audio && has_url && !is_drm
+            is_mp4_audio && !f["drmFamilies"].is_array() && usable(f)
         })
         .max_by_key(|f| {
             let track_prio: u8 = match f.get("audioTrack") {
@@ -1076,8 +1095,7 @@ async fn resolve_via_visionos(video_id: &str, visitor_data: Option<&str>) -> Res
                 Some(t)
                     if t["displayName"]
                         .as_str()
-                        .map(|d| d.to_ascii_lowercase().contains("original"))
-                        .unwrap_or(false) =>
+                        .is_some_and(|d| d.to_ascii_lowercase().contains("original")) =>
                 {
                     3
                 }
@@ -1088,42 +1106,30 @@ async fn resolve_via_visionos(video_id: &str, visitor_data: Option<&str>) -> Res
             let avg = f["averageBitrate"].as_u64().unwrap_or(0);
             (track_prio, br, avg)
         })
-        .ok_or_else(|| anyhow!("VISIONOS sin stream AAC/M4A compatible"))?;
+}
 
-    let url = best["url"]
-        .as_str()
-        .ok_or_else(|| anyhow!("VISIONOS stream sin URL"))?
-        .to_string();
-    let content_length = best["contentLength"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0);
-
-    let bitrate_bps = best["bitrate"].as_u64().unwrap_or(128_000) as u32;
-    let bitrate_kbps = bitrate_bps / 1000;
-    let duration_secs = best["approxDurationMs"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|ms| (ms / 1000) as u32)
-        .or_else(|| {
-            json["videoDetails"]["lengthSeconds"]
-                .as_str()
-                .and_then(|s| s.parse::<u32>().ok())
-        });
-    let loudness_db = best["loudnessDb"]
-        .as_f64()
-        .or_else(|| json["playerConfig"]["audioConfig"]["loudnessDb"].as_f64())
-        .map(|v| v as f32);
-
-    Ok(ResolvedAudio {
+fn resolved_from_format(
+    json: &serde_json::Value,
+    format: &serde_json::Value,
+    url: String,
+    user_agent: &str,
+) -> ResolvedAudio {
+    let number = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<u64>().ok());
+    let bitrate_kbps = format["bitrate"].as_u64().unwrap_or(128_000) as u32 / 1000;
+    ResolvedAudio {
         url,
-        user_agent: VISIONOS_UA.to_string(),
+        user_agent: user_agent.to_string(),
         bitrate_kbps,
-        codec_label: format!("AAC {} kbps", bitrate_kbps),
-        loudness_db,
-        duration_secs,
-        content_length,
-    })
+        codec_label: format!("AAC {bitrate_kbps} kbps"),
+        loudness_db: format["loudnessDb"]
+            .as_f64()
+            .or_else(|| json["playerConfig"]["audioConfig"]["loudnessDb"].as_f64())
+            .map(|v| v as f32),
+        duration_secs: number(&format["approxDurationMs"])
+            .map(|ms| (ms / 1000) as u32)
+            .or_else(|| number(&json["videoDetails"]["lengthSeconds"]).map(|s| s as u32)),
+        content_length: number(&format["contentLength"]).filter(|&n| n > 0),
+    }
 }
 
 /// Comprueba con peticiones `Range` que Google entrega audio real tanto al inicio (`0..64KB`)

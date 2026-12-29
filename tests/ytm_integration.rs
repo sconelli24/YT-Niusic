@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use yt_niusic::audio::prepare_decoded_stream;
+use yt_niusic::player_js::PlayerJs;
 use yt_niusic::ytm::YtmClient;
 
 /// Prueba real contra YouTube Music (opt-in con `--ignored --nocapture`).
@@ -134,4 +137,24 @@ async fn ytm_live_playlist_loads_every_page() {
     assert!(playlist.tracks.len() > 100, "should load past the first page");
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Avisa si YouTube cambia su reproductor y deja de poder descifrarse el audio Premium.
+#[tokio::test]
+#[ignore]
+async fn ytm_live_player_can_still_be_deciphered() {
+    let player = Arc::new(PlayerJs::fetch().await.expect("fetch player"));
+    let signature: String = ('a'..='z').chain('A'..='Z').chain('0'..='9').cycle().take(104).collect();
+    let url = "https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D141%26n%3DAbCdEfGhIjKlMnOpQ";
+
+    let started = std::time::Instant::now();
+    let result = player
+        .decipher(&format!("s={signature}&sp=sig&url={url}"))
+        .await
+        .expect("decipher");
+    println!("Deciphered in {:?}", started.elapsed());
+
+    assert!(result.contains("itag=141") && result.contains("&sig="));
+    assert!(!result.contains(&signature), "signature should be transformed");
+    assert!(!result.contains("AbCdEfGhIjKlMnOpQ"), "n should be transformed");
 }
