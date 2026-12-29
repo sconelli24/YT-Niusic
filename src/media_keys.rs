@@ -96,7 +96,6 @@ fn run_media_keys_thread(
     cmd_rx: mpsc::Receiver<MediaCmd>,
     event_tx: tokio_mpsc::UnboundedSender<OsMediaEvent>,
 ) {
-    use std::ffi::c_void;
     use std::ptr;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Console::GetConsoleWindow;
@@ -139,7 +138,7 @@ fn run_media_keys_thread(
     let config = PlatformConfig {
         dbus_name: "yt_niusic",
         display_name: "YT-Niusic",
-        hwnd: Some(hwnd as *mut c_void),
+        hwnd: Some(hwnd),
     };
 
     let mut controls = match souvlaki::MediaControls::new(config) {

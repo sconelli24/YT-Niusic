@@ -74,8 +74,9 @@ enum AudioCommand {
     },
     Pause,
     Resume,
-    TogglePause,
-    Stop,
+    Stop {
+        generation: u64,
+    },
     Seek(Duration),
     SetVolume(f32),
     Shutdown,
@@ -159,13 +160,9 @@ impl AudioEngine {
         let _ = self.cmd_tx.send(AudioCommand::Resume);
     }
 
-    pub fn toggle_pause(&self) {
-        let _ = self.cmd_tx.send(AudioCommand::TogglePause);
-    }
-
     pub fn stop(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        let _ = self.cmd_tx.send(AudioCommand::Stop);
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.cmd_tx.send(AudioCommand::Stop { generation });
     }
 
     pub fn seek(&self, position: Duration) {
@@ -264,6 +261,20 @@ fn rebuild_sink_if_invalidated(
     }
 }
 
+/// Actualiza el snapshot solo si sigue describiendo a la petición `owner`.
+/// Comprobarlo con el lock tomado evita pisar el estado que `play_stream` fija para una pista nueva.
+fn update_snapshot(
+    snapshot: &Mutex<PlaybackSnapshot>,
+    generation: &AtomicU64,
+    owner: u64,
+    apply: impl FnOnce(&mut PlaybackSnapshot),
+) {
+    let mut snap = snapshot.lock().unwrap();
+    if generation.load(Ordering::SeqCst) == owner {
+        apply(&mut snap);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_audio_thread(
     cmd_rx: mpsc::Receiver<AudioCommand>,
@@ -292,6 +303,8 @@ fn run_audio_thread(
     let mut active_track_id: Option<String> = None;
     let mut current_stream: Option<ResolvedAudio> = None;
     let mut playback_started = false;
+    // Petición a la que corresponde lo que está sonando
+    let mut playing_gen = 0u64;
     let mut last_pos_sample = Duration::ZERO;
     let mut stalled_ticks: u8 = 0;
     let mut recovered_for_gen: Option<u64> = None;
@@ -387,16 +400,18 @@ fn run_audio_thread(
                 player.play();
                 active_track_id = Some(track_id.clone());
                 playback_started = true;
+                playing_gen = req_gen;
                 last_pos_sample = initial_pos;
                 stalled_ticks = 0;
 
-                let mut snap = snapshot.lock().unwrap();
-                snap.status = PlaybackStatus::Playing;
-                snap.track_id = Some(track_id);
-                snap.position = initial_pos;
-                snap.duration = duration;
-                snap.codec_label = Some(codec_label);
-                snap.ended_track_id = None;
+                update_snapshot(&snapshot, &generation, playing_gen, |snap| {
+                    snap.status = PlaybackStatus::Playing;
+                    snap.track_id = Some(track_id);
+                    snap.position = initial_pos;
+                    snap.duration = duration;
+                    snap.codec_label = Some(codec_label);
+                    snap.ended_track_id = None;
+                });
             }
             Ok(AudioCommand::LoadFailed {
                 generation: req_gen,
@@ -406,35 +421,29 @@ fn run_audio_thread(
                     continue;
                 }
                 playback_started = false;
-                let mut snap = snapshot.lock().unwrap();
-                snap.status = PlaybackStatus::Error(error);
+                update_snapshot(&snapshot, &generation, req_gen, |snap| {
+                    snap.status = PlaybackStatus::Error(error);
+                });
             }
             Ok(AudioCommand::Pause) => {
                 if playback_started {
                     player.pause();
-                    let mut snap = snapshot.lock().unwrap();
-                    snap.status = PlaybackStatus::Paused;
+                    update_snapshot(&snapshot, &generation, playing_gen, |snap| {
+                        snap.status = PlaybackStatus::Paused;
+                    });
                 }
             }
             Ok(AudioCommand::Resume) => {
                 if playback_started {
                     player.play();
-                    let mut snap = snapshot.lock().unwrap();
-                    snap.status = PlaybackStatus::Playing;
+                    update_snapshot(&snapshot, &generation, playing_gen, |snap| {
+                        snap.status = PlaybackStatus::Playing;
+                    });
                 }
             }
-            Ok(AudioCommand::TogglePause) => {
-                if playback_started {
-                    if player.is_paused() {
-                        player.play();
-                        snapshot.lock().unwrap().status = PlaybackStatus::Playing;
-                    } else {
-                        player.pause();
-                        snapshot.lock().unwrap().status = PlaybackStatus::Paused;
-                    }
-                }
-            }
-            Ok(AudioCommand::Stop) => {
+            Ok(AudioCommand::Stop {
+                generation: req_gen,
+            }) => {
                 player.stop();
                 playback_started = false;
                 active_track_id = None;
@@ -442,10 +451,12 @@ fn run_audio_thread(
                 last_pos_sample = Duration::ZERO;
                 stalled_ticks = 0;
                 recovered_for_gen = None;
-                let mut snap = snapshot.lock().unwrap();
-                snap.status = PlaybackStatus::Idle;
-                snap.position = Duration::ZERO;
-                snap.ended_track_id = None;
+                // Si ya se pidió otra pista, el snapshot le pertenece a ella
+                update_snapshot(&snapshot, &generation, req_gen, |snap| {
+                    snap.status = PlaybackStatus::Idle;
+                    snap.position = Duration::ZERO;
+                    snap.ended_track_id = None;
+                });
             }
             Ok(AudioCommand::Seek(pos)) => {
                 if playback_started {
@@ -454,7 +465,9 @@ fn run_audio_thread(
                     } else {
                         last_pos_sample = pos;
                         stalled_ticks = 0;
-                        snapshot.lock().unwrap().position = pos;
+                        update_snapshot(&snapshot, &generation, playing_gen, |snap| {
+                            snap.position = pos;
+                        });
                     }
                 }
             }
@@ -479,29 +492,30 @@ fn run_audio_thread(
             }
         }
 
-        // Actualizamos progreso o detectamos fin natural de pista
-        if playback_started {
+        // Actualizamos progreso o detectamos fin natural de pista, salvo que ya se haya pedido otra
+        // cosa: el snapshot describe entonces a la pista nueva y no debe pisarse con la vieja
+        if playback_started && generation.load(Ordering::SeqCst) == playing_gen {
             if player.empty() {
                 playback_started = false;
                 current_stream = None;
                 last_pos_sample = Duration::ZERO;
                 stalled_ticks = 0;
                 let finished_id = active_track_id.take();
-                let mut snap = snapshot.lock().unwrap();
-                snap.status = PlaybackStatus::Idle;
-                snap.ended_track_id = finished_id;
+                update_snapshot(&snapshot, &generation, playing_gen, |snap| {
+                    snap.status = PlaybackStatus::Idle;
+                    snap.ended_track_id = finished_id;
+                });
             } else {
                 let pos = player.get_pos();
                 let paused = player.is_paused();
-                {
-                    let mut snap = snapshot.lock().unwrap();
+                update_snapshot(&snapshot, &generation, playing_gen, |snap| {
                     snap.position = pos;
                     snap.status = if paused {
                         PlaybackStatus::Paused
                     } else {
                         PlaybackStatus::Playing
                     };
-                }
+                });
 
                 if !paused && sink_invalidated.load(Ordering::Acquire) {
                     if pos == last_pos_sample {

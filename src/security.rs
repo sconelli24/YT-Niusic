@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustypipe::cache::CacheStorage;
 use zeroize::{Zeroize, Zeroizing};
@@ -137,8 +138,8 @@ pub fn secure_delete_file(path: &Path) -> std::io::Result<()> {
     }
     if let Ok(meta) = fs::metadata(path) {
         let len = meta.len() as usize;
-        if len > 0 {
-            if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+        if len > 0
+            && let Ok(mut f) = OpenOptions::new().write(true).open(path) {
                 let zeros = vec![0u8; len.min(1024 * 1024)];
                 let mut remaining = len;
                 while remaining > 0 {
@@ -150,7 +151,6 @@ pub fn secure_delete_file(path: &Path) -> std::io::Result<()> {
                 }
                 let _ = f.sync_all();
             }
-        }
     }
     fs::remove_file(path)
 }
@@ -209,8 +209,12 @@ pub fn cleanup_stale_auth_profiles(data_dir: &Path) {
 /// - Vincula el cifrado exclusivamente al usuario actual de Windows en esta PC.
 /// - Usa escritura atómica (`.tmp` + rename) para evitar corrupción.
 /// - Migra y destruye automáticamente cualquier `rustypipe_cache.json` plano anterior.
+/// - Mantiene una copia en memoria compartida entre clones, para no descifrar en cada petición.
+/// - Fuera de Windows no hay cifrado disponible: la sesión vive solo en esa copia en memoria.
+#[derive(Clone)]
 pub struct EncryptedCacheStorage {
     encrypted_path: PathBuf,
+    memory: Arc<Mutex<Option<Zeroizing<String>>>>,
 }
 
 impl EncryptedCacheStorage {
@@ -218,16 +222,24 @@ impl EncryptedCacheStorage {
         let encrypted_path = data_dir.join(ENCRYPTED_SESSION_FILE);
         let legacy_path = data_dir.join(LEGACY_CACHE_FILE);
 
-        let storage = Self { encrypted_path };
+        // Versiones anteriores guardaban aquí la sesión en texto plano fuera de Windows
+        #[cfg(not(windows))]
+        if encrypted_path.exists() {
+            let _ = secure_delete_file(&encrypted_path);
+        }
+
+        let storage = Self {
+            encrypted_path,
+            memory: Arc::default(),
+        };
 
         // Migración automática y borrado seguro de cualquier caché plano heredado
         if legacy_path.exists() {
-            if !storage.encrypted_path.exists() {
-                if let Ok(mut plaintext) = fs::read_to_string(&legacy_path) {
+            if !storage.encrypted_path.exists()
+                && let Ok(mut plaintext) = fs::read_to_string(&legacy_path) {
                     storage.write(&plaintext);
                     plaintext.zeroize();
                 }
-            }
             let _ = secure_delete_file(&legacy_path);
         }
 
@@ -241,6 +253,10 @@ impl EncryptedCacheStorage {
 
 impl CacheStorage for EncryptedCacheStorage {
     fn write(&self, data: &str) {
+        // El lock se mantiene hasta terminar: dos escrituras a la vez usarían el mismo archivo temporal
+        let mut memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        *memory = Some(Zeroizing::new(data.to_string()));
+
         let ciphertext = match dpapi_protect(data.as_bytes()) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -255,10 +271,7 @@ impl CacheStorage for EncryptedCacheStorage {
             f.write_all(&ciphertext)?;
             f.sync_all()?;
             drop(f);
-            // En Windows, rename falla si el destino existe; usamos reemplazo seguro
-            if self.encrypted_path.exists() {
-                let _ = fs::remove_file(&self.encrypted_path);
-            }
+            // Reemplaza el destino de forma atómica: nunca queda un momento sin sesión guardada
             fs::rename(&tmp_path, &self.encrypted_path)?;
             Ok(())
         })();
@@ -270,6 +283,11 @@ impl CacheStorage for EncryptedCacheStorage {
     }
 
     fn read(&self) -> Option<String> {
+        let mut memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = memory.as_ref() {
+            return Some(cached.to_string());
+        }
+
         if !self.encrypted_path.exists() {
             return None;
         }
@@ -282,6 +300,7 @@ impl CacheStorage for EncryptedCacheStorage {
             Ok(mut plain_bytes) => {
                 let text = String::from_utf8(plain_bytes.clone()).ok();
                 plain_bytes.zeroize();
+                *memory = text.clone().map(Zeroizing::new);
                 text
             }
             Err(e) => {
@@ -395,13 +414,13 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(plaintext.to_vec())
+fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    Err("solo disponible en Windows; la sesión no se guarda en disco".into())
 }
 
 #[cfg(not(windows))]
-fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(ciphertext.to_vec())
+fn dpapi_unprotect(_ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    Err("solo disponible en Windows".into())
 }
 
 #[cfg(test)]
@@ -428,9 +447,30 @@ mod tests {
             "El archivo DPAPI no debe contener texto plano"
         );
 
-        // Al leer de nuevo debe descifrar exactamente lo guardado
-        let restored = storage.read().expect("should decrypt DPAPI cache");
+        // Una instancia nueva (sin copia en memoria) debe descifrar exactamente lo guardado
+        let restored = EncryptedCacheStorage::new(&tmp).read().expect("should decrypt DPAPI cache");
         assert_eq!(restored, secret_json);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_writes_leave_a_readable_session() {
+        let tmp = std::env::temp_dir().join("yt_niusic_dpapi_concurrent_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let storage = EncryptedCacheStorage::new(&tmp);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let storage = storage.clone();
+                s.spawn(move || storage.write(&format!("session-{i}")));
+            }
+        });
+        let on_disk = EncryptedCacheStorage::new(&tmp).read();
+        assert!(on_disk.is_some());
+        assert_eq!(on_disk, storage.read());
 
         let _ = fs::remove_dir_all(&tmp);
     }

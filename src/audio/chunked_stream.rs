@@ -10,6 +10,8 @@ use futures_util::stream::{self, Stream};
 use stream_download::http::reqwest as sd_reqwest;
 use stream_download::source::{DecodeError, SourceStream};
 
+use crate::http;
+
 /// Tamaño de bloque para peticiones Range contra `googlevideo.com` (512 KB).
 /// YouTube rechaza con 403 peticiones GET abiertas o de rango completo en clientes móviles,
 /// pero sirve bloques <= 1 MB a máxima velocidad sin throttling.
@@ -39,8 +41,8 @@ type InnerBoxStream = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send
 
 /// Stream HTTP por bloques `Range` compatible con `stream-download` (`Read + Seek`).
 pub struct ChunkedYtStream {
-    client: sd_reqwest::Client,
     url: String,
+    user_agent: String,
     total_len: u64,
     inner: Mutex<InnerBoxStream>,
 }
@@ -59,26 +61,17 @@ impl SourceStream for ChunkedYtStream {
     type StreamCreationError = ChunkedStreamError;
 
     async fn create(params: Self::Params) -> Result<Self, Self::StreamCreationError> {
-        let client = sd_reqwest::Client::builder()
-            .user_agent(&params.user_agent)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| ChunkedStreamError(format!("Error creando cliente HTTP: {e}")))?;
-
         let first_end = params
             .content_length
             .map(|len| len.saturating_sub(1).min(CHUNK_SIZE - 1))
             .unwrap_or(CHUNK_SIZE - 1);
 
-        let resp = client
-            .get(&params.url)
-            .header(
-                sd_reqwest::header::RANGE,
-                format!("bytes=0-{first_end}"),
-            )
+        let resp = range_request(&params.url, &params.user_agent, 0, first_end)
             .send()
             .await
-            .map_err(|e| ChunkedStreamError(format!("Error conectando al stream: {e}")))?;
+            .map_err(|e| {
+                ChunkedStreamError(format!("Error conectando al stream: {}", http::redact(e)))
+            })?;
 
         let status = resp.status();
         if !status.is_success() && status != sd_reqwest::StatusCode::PARTIAL_CONTENT {
@@ -97,20 +90,22 @@ impl SourceStream for ChunkedYtStream {
         let first_chunk = resp
             .bytes()
             .await
-            .map_err(|e| ChunkedStreamError(format!("Error leyendo primer bloque: {e}")))?;
+            .map_err(|e| {
+                ChunkedStreamError(format!("Error leyendo primer bloque: {}", http::redact(e)))
+            })?;
 
         let next_offset = first_chunk.len() as u64;
         let stream = build_chunk_stream(
-            client.clone(),
             params.url.clone(),
+            params.user_agent.clone(),
             Some(first_chunk),
             next_offset,
             total_len,
         );
 
         Ok(Self {
-            client,
             url: params.url,
+            user_agent: params.user_agent,
             total_len,
             inner: Mutex::new(stream),
         })
@@ -125,7 +120,7 @@ impl SourceStream for ChunkedYtStream {
         let stream = if start >= limit {
             Box::pin(stream::empty()) as InnerBoxStream
         } else {
-            build_chunk_stream(self.client.clone(), self.url.clone(), None, start, limit)
+            build_chunk_stream(self.url.clone(), self.user_agent.clone(), None, start, limit)
         };
         *self.inner.lock().unwrap() = stream;
         Ok(())
@@ -140,42 +135,48 @@ impl SourceStream for ChunkedYtStream {
     }
 }
 
+fn range_request(url: &str, user_agent: &str, start: u64, end: u64) -> sd_reqwest::RequestBuilder {
+    http::client()
+        .get(url)
+        .timeout(Duration::from_secs(20))
+        .header(sd_reqwest::header::USER_AGENT, user_agent)
+        .header(sd_reqwest::header::RANGE, format!("bytes={start}-{end}"))
+}
+
 struct ChunkState {
-    client: sd_reqwest::Client,
     url: String,
+    user_agent: String,
     buffered_first: Option<Bytes>,
     offset: u64,
     limit: u64,
 }
 
 fn build_chunk_stream(
-    client: sd_reqwest::Client,
     url: String,
+    user_agent: String,
     buffered_first: Option<Bytes>,
     offset: u64,
     limit: u64,
 ) -> InnerBoxStream {
     let state = ChunkState {
-        client,
         url,
+        user_agent,
         buffered_first,
         offset,
         limit,
     };
 
     Box::pin(stream::unfold(state, |mut st| async move {
-        if let Some(first) = st.buffered_first.take() {
-            if !first.is_empty() {
+        if let Some(first) = st.buffered_first.take()
+            && !first.is_empty() {
                 return Some((Ok(first), st));
             }
-        }
 
         if st.offset >= st.limit {
             return None;
         }
 
         let end = (st.offset + CHUNK_SIZE - 1).min(st.limit - 1);
-        let range_header = format!("bytes={}-{end}", st.offset);
 
         let mut last_err: Option<io::Error> = None;
         for attempt in 0..3u8 {
@@ -184,16 +185,16 @@ fn build_chunk_stream(
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
 
-            let resp = match st
-                .client
-                .get(&st.url)
-                .header(sd_reqwest::header::RANGE, &range_header)
+            let resp = match range_request(&st.url, &st.user_agent, st.offset, end)
                 .send()
                 .await
             {
                 Ok(r) => r,
                 Err(e) => {
-                    last_err = Some(io::Error::other(format!("Error HTTP chunk: {e}")));
+                    last_err = Some(io::Error::other(format!(
+                        "Error HTTP chunk: {}",
+                        http::redact(e)
+                    )));
                     continue;
                 }
             };
@@ -201,7 +202,8 @@ fn build_chunk_stream(
             let status = resp.status();
             if !status.is_success() && status != sd_reqwest::StatusCode::PARTIAL_CONTENT {
                 let err = io::Error::other(format!(
-                    "HTTP {status} descargando bloque {range_header}"
+                    "HTTP {status} descargando bloque {}-{end}",
+                    st.offset
                 ));
                 // 403/404 no se recuperan reintentando el mismo bloque
                 if status == sd_reqwest::StatusCode::FORBIDDEN
@@ -220,7 +222,10 @@ fn build_chunk_stream(
                     return Some((Ok(bytes), st));
                 }
                 Err(e) => {
-                    last_err = Some(io::Error::other(format!("Error leyendo bloque: {e}")));
+                    last_err = Some(io::Error::other(format!(
+                        "Error leyendo bloque: {}",
+                        http::redact(e)
+                    )));
                 }
             }
         }

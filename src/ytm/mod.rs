@@ -1,14 +1,16 @@
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use rustypipe::cache::CacheStorage;
 use rustypipe::client::{ClientType, OauthDeviceCode, RustyPipe, RustyPipeQuery};
-use rustypipe::model::paginator::ContinuationEndpoint;
+use rustypipe::error::{Error as RpError, ExtractionError, UnavailabilityReason};
+use rustypipe::model::paginator::{ContinuationEndpoint, Paginator};
+use rustypipe::model::traits::FromYtItem;
 use rustypipe::model::{
-    AlbumItem, AlbumType, AudioCodec, AudioStream, AudioTrackType, MusicAlbum, Thumbnail,
-    TrackItem,
+    AlbumItem, AlbumType, AudioCodec, AudioStream, AudioTrackType, MusicAlbum, MusicPlaylist,
+    MusicPlaylistItem, Thumbnail, TrackItem,
 };
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
@@ -18,6 +20,13 @@ use zeroize::Zeroizing;
 use crate::security::{
     filter_minimal_ytm_cookies, secure_delete_file, CookieFilterStats, EncryptedCacheStorage,
 };
+
+/// Tope de elementos por lista de biblioteca, para acotar memoria y peticiones.
+const MAX_LIBRARY_ITEMS: usize = 5000;
+const LIBRARY_PAGING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Identificadores de visitante que se prueban por canción (ver `resolve_visionos_stream`).
+const MAX_VISITOR_ATTEMPTS: u8 = 5;
 
 /// Canción normalizada de YouTube Music.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +56,15 @@ pub struct AlbumDetail {
     pub summary: AlbumSummary,
     pub tracks: Vec<Track>,
     pub playlist_id: Option<String>,
+}
+
+/// Playlist guardada en la biblioteca.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistSummary {
+    pub id: String,
+    pub title: String,
+    pub owner: String,
+    pub track_count: Option<u64>,
 }
 
 /// Página de recomendaciones de Radio / "A continuación" de Google.
@@ -114,15 +132,17 @@ impl std::fmt::Debug for OAuthSession {
 #[derive(Clone)]
 pub struct YtmClient {
     rp: RustyPipe,
-    storage_dir: PathBuf,
+    storage: EncryptedCacheStorage,
+    /// Último identificador de visitante con el que YouTube entregó un stream completo.
+    working_visitor: Arc<Mutex<Option<String>>>,
 }
 
 impl YtmClient {
     pub fn new(storage_dir: &Path) -> Result<Self> {
-        let encrypted_storage = EncryptedCacheStorage::new(storage_dir);
+        let storage = EncryptedCacheStorage::new(storage_dir);
         let rp = RustyPipe::builder()
             .storage_dir(storage_dir)
-            .storage(Box::new(encrypted_storage))
+            .storage(Box::new(storage.clone()))
             .no_reporter()
             .timezone_local()
             .build()
@@ -130,7 +150,8 @@ impl YtmClient {
 
         Ok(Self {
             rp,
-            storage_dir: storage_dir.to_path_buf(),
+            storage,
+            working_visitor: Arc::default(),
         })
     }
 
@@ -315,14 +336,14 @@ impl YtmClient {
         Ok(map_album_detail(album))
     }
 
-    /// Obtiene canciones con "Me gusta" de la cuenta vinculada (requiere cookies).
+    /// Obtiene todas las canciones con "Me gusta" de la cuenta vinculada (requiere cookies).
     pub async fn get_liked_tracks(&self) -> Result<Vec<Track>> {
-        let playlist = self
-            .rp
-            .query()
+        let query = self.rp.query().authenticated();
+        let mut playlist = query
             .music_liked_tracks()
             .await
             .context("No se pudieron cargar tus canciones con Me gusta (requiere sesión con cookies)")?;
+        load_remaining_pages(&mut playlist.tracks, &query).await;
 
         Ok(playlist.tracks.items.into_iter().map(map_track).collect())
     }
@@ -341,14 +362,38 @@ impl YtmClient {
 
     /// Obtiene álbumes guardados de la cuenta vinculada (requiere cookies).
     pub async fn get_saved_albums(&self) -> Result<Vec<AlbumSummary>> {
-        let page = self
-            .rp
-            .query()
+        let query = self.rp.query().authenticated();
+        let mut page = query
             .music_saved_albums()
             .await
             .context("No se pudieron cargar tus álbumes guardados (requiere sesión con cookies)")?;
+        load_remaining_pages(&mut page, &query).await;
 
         Ok(page.items.into_iter().map(map_album_item).collect())
+    }
+
+    /// Obtiene las playlists guardadas de la cuenta vinculada (requiere cookies).
+    pub async fn get_saved_playlists(&self) -> Result<Vec<PlaylistSummary>> {
+        let query = self.rp.query().authenticated();
+        let mut page = query
+            .music_saved_playlists()
+            .await
+            .context("No se pudieron cargar tus playlists (requiere sesión con cookies)")?;
+        load_remaining_pages(&mut page, &query).await;
+
+        Ok(page.items.into_iter().map(map_playlist_item).collect())
+    }
+
+    /// Obtiene una playlist con todas sus canciones.
+    pub async fn get_playlist(&self, playlist_id: &str) -> Result<AlbumDetail> {
+        let query = self.music_query();
+        let mut playlist = query
+            .music_playlist(playlist_id)
+            .await
+            .context("Error al cargar la playlist de YouTube Music")?;
+        load_remaining_pages(&mut playlist.tracks, &query).await;
+
+        Ok(map_playlist_detail(playlist))
     }
 
     /// Genera la cola de recomendaciones automáticas de Google ("Radio / A continuación")
@@ -406,21 +451,25 @@ impl YtmClient {
     ///
     /// Prioriza clientes de alta fiabilidad sin corte de 1 MB (primero `VISIONOS` nativo y luego respaldos
     /// de RustyPipe), verificando tanto el inicio del stream como un bloque posterior a 1 MB antes de reproducir.
+    ///
+    /// No obtiene el stream Premium de 256 kbps: solo lo entregan clientes con sesión cuyo reproductor
+    /// RustyPipe 0.11.4 ya no logra descifrar ("could not extract sig fn name").
     pub async fn resolve_audio_stream(&self, video_id: &str) -> Result<ResolvedAudio> {
         // 1) Cliente nativo VISIONOS: entrega streams AAC/M4A directos completos sin corte 403 al 1 MB (~50s).
-        let visitor_data = self.rp.query().get_visitor_data(false).await.ok();
-        if let Ok(resolved) = resolve_via_visionos(video_id, visitor_data.as_deref()).await {
-            return Ok(resolved);
-        }
+        let main_err = match self.resolve_visionos_stream(video_id).await {
+            Ok(resolved) => return Ok(resolved),
+            Err(e) => e,
+        };
+        tracing::debug!("VISIONOS falló para {video_id}: {main_err:#}");
 
         let status = self.auth_status();
 
         // 2) Respaldos de RustyPipe si VISIONOS no estuviera disponible para alguna pista específica.
-        let mut attempts: Vec<(ClientType, bool)> = Vec::new();
+        //    iOS va primero porque no necesita descifrar el reproductor web, que tarda y puede fallar.
+        let mut attempts: Vec<(ClientType, bool)> = vec![(ClientType::Ios, false)];
         if status.has_oauth {
             attempts.push((ClientType::Tv, true));
         }
-        attempts.push((ClientType::Ios, false));
         attempts.push((ClientType::Android, false));
         attempts.push((ClientType::Tv, false));
         if status.has_cookie {
@@ -428,49 +477,18 @@ impl YtmClient {
         }
         attempts.push((ClientType::Desktop, false));
 
-        let mut last_err = String::from("No se encontró un stream de audio reproducible");
-
         for (client_type, use_auth) in attempts {
-            let query = if use_auth {
-                self.rp.query().authenticated()
-            } else {
-                self.rp.query().unauthenticated()
-            };
-
-            let player = match query.player_from_client(video_id, client_type).await {
-                Ok(p) => p,
-                Err(e) => {
-                    last_err = format!("{client_type:?}: {e}");
-                    tracing::debug!("Player fallback ({client_type:?}): {e}");
-                    continue;
+            match self
+                .stream_from_client(video_id, client_type, use_auth)
+                .await
+            {
+                Ok(resolved) => return Ok(resolved),
+                Err(e) if is_gone(&e) => {
+                    return Err(e.context("La canción ya no está disponible en YouTube Music"));
                 }
-            };
-
-            let Some(best) = select_best_compatible_audio(&player.audio_streams) else {
-                last_err = format!("{client_type:?}: sin streams M4A/AAC compatibles");
-                continue;
-            };
-
-            let ua = query.user_agent(player.client_type).into_owned();
-            let content_len = (best.size > 0).then_some(best.size);
-            if probe_stream_url(&best.url, &ua, content_len).await {
-                let bitrate_kbps = best.bitrate / 1000;
-                let duration_secs = best
-                    .duration_ms
-                    .map(|ms| ms / 1000)
-                    .or((player.details.duration > 0).then_some(player.details.duration));
-
-                return Ok(ResolvedAudio {
-                    url: best.url.clone(),
-                    user_agent: ua,
-                    bitrate_kbps,
-                    codec_label: format!("AAC {} kbps", bitrate_kbps),
-                    loudness_db: best.loudness_db,
-                    duration_secs,
-                    content_length: content_len,
-                });
-            } else {
-                last_err = format!("{client_type:?}: el servidor rechazó el stream (403/corte >1MB)");
+                Err(e) => {
+                    tracing::debug!("Respaldo {client_type:?} falló para {video_id}: {e:#}");
+                }
             }
         }
 
@@ -479,9 +497,77 @@ impl YtmClient {
             return Ok(fallback);
         }
 
-        Err(anyhow!(
-            "No se pudo obtener un stream reproducible para {video_id}: {last_err}"
-        ))
+        Err(main_err.context("No se pudo obtener un stream reproducible"))
+    }
+
+    /// Resuelve el stream vía `VISIONOS`, cambiando de identificador de visitante si hace falta.
+    ///
+    /// Con algunos identificadores YouTube responde 403 a partir del primer MB, siempre y para cualquier
+    /// cliente. Se prueba con otros nuevos y se conserva el que funciona para las siguientes canciones.
+    async fn resolve_visionos_stream(&self, video_id: &str) -> Result<ResolvedAudio> {
+        let remembered = self.lock_working_visitor().clone();
+        let mut visitor = match remembered {
+            Some(v) => Some(v),
+            None => self.rp.query().get_visitor_data(false).await.ok(),
+        };
+
+        for attempt in 1..=MAX_VISITOR_ATTEMPTS {
+            let stream = resolve_via_visionos(video_id, visitor.as_deref()).await?;
+            if probe_stream_url(&stream.url, &stream.user_agent, stream.content_length).await {
+                *self.lock_working_visitor() = visitor;
+                return Ok(stream);
+            }
+            tracing::debug!("Stream cortado para {video_id} (visitante {attempt})");
+            if attempt < MAX_VISITOR_ATTEMPTS {
+                visitor = self.rp.query().get_visitor_data(true).await.ok();
+            }
+        }
+        *self.lock_working_visitor() = None;
+        Err(anyhow!("stream rechazado en verificación Range (>1MB)"))
+    }
+
+    fn lock_working_visitor(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.working_visitor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Obtiene de un cliente concreto el mejor stream AAC y comprueba que se descarga.
+    async fn stream_from_client(
+        &self,
+        video_id: &str,
+        client_type: ClientType,
+        use_auth: bool,
+    ) -> Result<ResolvedAudio> {
+        let query = if use_auth {
+            self.rp.query().authenticated()
+        } else {
+            self.rp.query().unauthenticated()
+        };
+        let player = query.player_from_client(video_id, client_type).await?;
+
+        let best = select_best_compatible_audio(&player.audio_streams)
+            .ok_or_else(|| anyhow!("sin streams M4A/AAC compatibles"))?;
+
+        let user_agent = query.user_agent(player.client_type).into_owned();
+        let content_length = (best.size > 0).then_some(best.size);
+        if !probe_stream_url(&best.url, &user_agent, content_length).await {
+            return Err(anyhow!("el servidor rechazó el stream (403/corte >1MB)"));
+        }
+
+        let bitrate_kbps = best.bitrate / 1000;
+        Ok(ResolvedAudio {
+            url: best.url.clone(),
+            user_agent,
+            bitrate_kbps,
+            codec_label: format!("AAC {bitrate_kbps} kbps"),
+            loudness_db: best.loudness_db,
+            duration_secs: best
+                .duration_ms
+                .map(|ms| ms / 1000)
+                .or((player.details.duration > 0).then_some(player.details.duration)),
+            content_length,
+        })
     }
 
     /// Consulta en YouTube Music si la canción actual tiene Me gusta, No me gusta o ninguno.
@@ -531,14 +617,10 @@ impl YtmClient {
         let tracking_url = build_playback_tracking_url(base_url, &cpn);
         let (auth, sapisidhash) = self.load_stored_auth()?;
 
-        let client = sd_reqwest::Client::builder()
-            .user_agent(YTM_UA)
-            .timeout(Duration::from_secs(12))
-            .build()
-            .context("No se pudo crear cliente HTTP para historial de YouTube Music")?;
-
-        let mut req = client
+        let mut req = crate::http::client()
             .get(&tracking_url)
+            .timeout(API_TIMEOUT)
+            .header(sd_reqwest::header::USER_AGENT, YTM_UA)
             .header(sd_reqwest::header::ORIGIN, YTM_ORIGIN)
             .header(sd_reqwest::header::REFERER, format!("{YTM_ORIGIN}/"))
             .header(sd_reqwest::header::AUTHORIZATION, sapisidhash)
@@ -555,6 +637,7 @@ impl YtmClient {
         let resp = req
             .send()
             .await
+            .map_err(crate::http::redact)
             .context("Error de red al sincronizar historial con YouTube Music")?;
 
         if !resp.status().is_success() {
@@ -569,7 +652,7 @@ impl YtmClient {
 
     fn load_stored_auth(&self) -> Result<(StoredAuthCookie, String)> {
         let raw_json = Zeroizing::new(
-            EncryptedCacheStorage::new(&self.storage_dir)
+            self.storage
                 .read()
                 .ok_or_else(|| anyhow!("No hay sesión de Google guardada (requiere cookies)"))?,
         );
@@ -592,12 +675,6 @@ impl YtmClient {
     ) -> Result<serde_json::Value> {
         let (auth, sapisidhash) = self.load_stored_auth()?;
 
-        let client = sd_reqwest::Client::builder()
-            .user_agent(YTM_UA)
-            .timeout(Duration::from_secs(12))
-            .build()
-            .context("No se pudo crear cliente HTTP para YouTube Music")?;
-
         let mut body = serde_json::Map::new();
         body.insert(
             "context".into(),
@@ -615,8 +692,10 @@ impl YtmClient {
         }
 
         let url = format!("{YTM_ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false");
-        let mut req = client
+        let mut req = crate::http::client()
             .post(url)
+            .timeout(API_TIMEOUT)
+            .header(sd_reqwest::header::USER_AGENT, YTM_UA)
             .header(sd_reqwest::header::ORIGIN, YTM_ORIGIN)
             .header(sd_reqwest::header::REFERER, YTM_ORIGIN)
             .header(sd_reqwest::header::CONTENT_TYPE, "application/json")
@@ -652,6 +731,7 @@ impl YtmClient {
     }
 }
 
+const API_TIMEOUT: Duration = Duration::from_secs(12);
 const YTM_ORIGIN: &str = "https://music.youtube.com";
 const YTM_WEB_REMIX_VER: &str = "1.20241216.01.00";
 const YTM_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
@@ -798,8 +878,8 @@ fn extract_like_status_from_next(json: &serde_json::Value, video_id: &str) -> Op
     fn walk_view_model(val: &serde_json::Value) -> Option<LikeStatus> {
         match val {
             serde_json::Value::Object(map) => {
-                if let Some(vm) = map.get("likeButtonViewModel") {
-                    if let Some(st) = vm
+                if let Some(vm) = map.get("likeButtonViewModel")
+                    && let Some(st) = vm
                         .pointer("/likeStatusEntity/likeStatus")
                         .or_else(|| vm.pointer("/likeButtonViewModel/likeStatusEntity/likeStatus"))
                         .and_then(|v| v.as_str())
@@ -807,7 +887,6 @@ fn extract_like_status_from_next(json: &serde_json::Value, video_id: &str) -> Op
                     {
                         return Some(st);
                     }
-                }
                 for child in map.values() {
                     if let Some(found) = walk_view_model(child) {
                         return Some(found);
@@ -880,6 +959,17 @@ fn extract_like_status_from_next(json: &serde_json::Value, video_id: &str) -> Op
         .or_else(|| walk_legacy(json, None))
 }
 
+/// `true` si la canción fue borrada o es privada: ningún otro cliente podrá reproducirla.
+fn is_gone(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<RpError>(),
+        Some(RpError::Extraction(ExtractionError::Unavailable {
+            reason: UnavailabilityReason::Deleted | UnavailabilityReason::Private,
+            ..
+        }))
+    )
+}
+
 /// Selecciona el stream de audio no-DRM compatible con Symphonia/Rodio de mayor bitrate.
 fn select_best_compatible_audio(streams: &[AudioStream]) -> Option<&AudioStream> {
     let mut candidates: Vec<&AudioStream> = streams
@@ -912,12 +1002,6 @@ async fn resolve_via_visionos(video_id: &str, visitor_data: Option<&str>) -> Res
     const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
     const VISIONOS_VER: &str = "1.02";
 
-    let client = sd_reqwest::Client::builder()
-        .user_agent(VISIONOS_UA)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .context("No se pudo crear cliente HTTP para VISIONOS")?;
-
     let mut client_ctx = serde_json::json!({
         "clientName": "VISIONOS",
         "clientVersion": VISIONOS_VER,
@@ -939,8 +1023,10 @@ async fn resolve_via_visionos(video_id: &str, visitor_data: Option<&str>) -> Res
         "racyCheckOk": true
     });
 
-    let mut req = client
+    let mut req = crate::http::client()
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .timeout(API_TIMEOUT)
+        .header(sd_reqwest::header::USER_AGENT, VISIONOS_UA)
         .header("X-YouTube-Client-Name", "101")
         .header("X-YouTube-Client-Version", VISIONOS_VER)
         .header(sd_reqwest::header::CONTENT_TYPE, "application/json")
@@ -1013,10 +1099,6 @@ async fn resolve_via_visionos(video_id: &str, visitor_data: Option<&str>) -> Res
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0);
 
-    if !probe_stream_url(&url, VISIONOS_UA, content_length).await {
-        return Err(anyhow!("VISIONOS stream rechazado en verificación Range (>1MB)"));
-    }
-
     let bitrate_bps = best["bitrate"].as_u64().unwrap_or(128_000) as u32;
     let bitrate_kbps = bitrate_bps / 1000;
     let duration_secs = best["approxDurationMs"]
@@ -1047,48 +1129,62 @@ async fn resolve_via_visionos(video_id: &str, visitor_data: Option<&str>) -> Res
 /// Comprueba con peticiones `Range` que Google entrega audio real tanto al inicio (`0..64KB`)
 /// como más allá del umbral de 1 MiB (`>1.05MB`) para descartar streams que se cortan con 403 a los ~50s.
 async fn probe_stream_url(url: &str, user_agent: &str, content_length: Option<u64>) -> bool {
-    let Ok(client) = sd_reqwest::Client::builder()
-        .user_agent(user_agent)
-        .timeout(Duration::from_secs(8))
-        .build()
-    else {
-        return false;
-    };
-
-    async fn check_range(client: &sd_reqwest::Client, url: &str, range: &str) -> bool {
-        match client
+    async fn check_range(url: &str, user_agent: &str, range: String) -> bool {
+        match crate::http::client()
             .get(url)
+            .timeout(Duration::from_secs(8))
+            .header(sd_reqwest::header::USER_AGENT, user_agent)
             .header(sd_reqwest::header::RANGE, range)
             .send()
             .await
         {
             Ok(mut resp) => {
                 let status = resp.status();
-                if !status.is_success() && status != sd_reqwest::StatusCode::PARTIAL_CONTENT {
+                if !status.is_success() {
+                    tracing::debug!("Sondeo del stream rechazado: HTTP {status}");
                     return false;
                 }
-                matches!(resp.chunk().await, Ok(Some(bytes)) if !bytes.is_empty())
+                match resp.chunk().await {
+                    Ok(Some(bytes)) => !bytes.is_empty(),
+                    Ok(None) => false,
+                    Err(e) => {
+                        let e = anyhow::Error::new(crate::http::redact(e));
+                        tracing::debug!("Sondeo del stream interrumpido: {e:#}");
+                        false
+                    }
+                }
             }
-            Err(_) => false,
+            Err(e) => {
+                let e = anyhow::Error::new(crate::http::redact(e));
+                tracing::debug!("Sondeo del stream sin respuesta: {e:#}");
+                false
+            }
         }
     }
 
-    if !check_range(&client, url, "bytes=0-65535").await {
-        return false;
-    }
-
-    if let Some(total) = content_length
-        && total > 1_100_000
-    {
-        let start = 1_100_000u64;
-        let end = (start + 65_535).min(total - 1);
-        let late_range = format!("bytes={start}-{end}");
-        if !check_range(&client, url, &late_range).await {
-            return false;
+    let start_ok = check_range(url, user_agent, "bytes=0-65535".into());
+    let late_ok = async {
+        const LATE_START: u64 = 1_100_000;
+        match content_length {
+            Some(total) if total > LATE_START => {
+                let end = (LATE_START + 65_535).min(total - 1);
+                check_range(url, user_agent, format!("bytes={LATE_START}-{end}")).await
+            }
+            _ => true,
         }
-    }
+    };
+    let (start_ok, late_ok) = tokio::join!(start_ok, late_ok);
+    start_ok && late_ok
+}
 
-    true
+/// Carga el resto de páginas de una lista. Si algo falla se queda con lo que ya se obtuvo.
+async fn load_remaining_pages<T: FromYtItem>(list: &mut Paginator<T>, query: &RustyPipeQuery) {
+    let paging = list.extend_limit(query, MAX_LIBRARY_ITEMS);
+    match tokio::time::timeout(LIBRARY_PAGING_TIMEOUT, paging).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("Lista incompleta, falló una página: {e}"),
+        Err(_) => tracing::warn!("Lista incompleta, se agotó el tiempo de carga"),
+    }
 }
 
 /// Respaldo opcional si el usuario tiene `yt-dlp` instalado y los clientes nativos fallan.
@@ -1176,6 +1272,34 @@ fn map_album_item(a: AlbumItem) -> AlbumSummary {
         year: a.year,
         album_type: album_type_label(a.album_type),
         cover_url: best_thumbnail(&a.cover),
+    }
+}
+
+fn map_playlist_item(p: MusicPlaylistItem) -> PlaylistSummary {
+    PlaylistSummary {
+        id: p.id,
+        title: p.name,
+        owner: playlist_owner(p.channel.map(|c| c.name)),
+        track_count: p.track_count,
+    }
+}
+
+fn playlist_owner(channel: Option<String>) -> String {
+    channel.unwrap_or_else(|| "YouTube Music".to_string())
+}
+
+fn map_playlist_detail(p: MusicPlaylist) -> AlbumDetail {
+    AlbumDetail {
+        summary: AlbumSummary {
+            id: p.id.clone(),
+            title: p.name,
+            artist: playlist_owner(p.channel.map(|c| c.name)),
+            year: None,
+            album_type: "Playlist".to_string(),
+            cover_url: best_thumbnail(&p.thumbnail),
+        },
+        tracks: p.tracks.items.into_iter().map(map_track).collect(),
+        playlist_id: Some(p.id),
     }
 }
 

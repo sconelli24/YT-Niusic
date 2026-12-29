@@ -1,7 +1,10 @@
 pub mod audio;
 pub mod browser_auth;
 pub mod config;
+pub mod http;
+pub mod logging;
 pub mod media_keys;
+pub mod playback;
 pub mod queue;
 pub mod security;
 pub mod tui;
