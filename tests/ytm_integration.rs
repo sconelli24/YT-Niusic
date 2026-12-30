@@ -165,6 +165,26 @@ async fn ytm_live_artist_page_lists_songs_and_albums() {
     assert!(songs.tracks.len() > artist.top_tracks.len());
 }
 
+#[tokio::test]
+#[ignore]
+async fn ytm_live_lyrics_are_optional() {
+    let tmp = std::env::temp_dir().join("yt_niusic_lyrics_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let client = YtmClient::new(&tmp).expect("init YtmClient");
+
+    for (query, has_lyrics) in [
+        ("Daft Punk Instant Crush", true),
+        ("Glenn Gould Goldberg Variations Aria", false),
+    ] {
+        let song = client.search_songs(query).await.expect("search").remove(0);
+        let lyrics = client.get_lyrics(&song.id).await.expect("get_lyrics");
+        println!("{}: {:?}", song.title, lyrics.as_ref().map(|l| &l.source));
+        assert_eq!(lyrics.is_some_and(|l| l.body.lines().count() > 10), has_lyrics);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Avisa si YouTube cambia su reproductor y deja de poder descifrarse el audio Premium.
 #[tokio::test]
 #[ignore]

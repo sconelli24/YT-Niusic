@@ -38,6 +38,7 @@ const HELP_RIGHT: &[(&str, &[Key])] = &[
         &[
             ("/", "Search"),
             ("1 - 5", "Switch tab"),
+            ("v", "Cover and lyrics"),
             ("Tab", "Catalog / queue"),
             ("↑ / ↓", "Move"),
             ("Enter", "Play or open"),
@@ -63,6 +64,21 @@ impl TuiApp {
         }
 
         let mut keys = Vec::new();
+        if self.player_view {
+            let cover_mode = if self.settings.cover_in_color {
+                "Amber cover"
+            } else {
+                "Color cover"
+            };
+            return vec![
+                ("Esc", "Back"),
+                ("↑/↓", "Scroll"),
+                ("c", cover_mode),
+                ("Space", "Pause"),
+                ("n/p", "Next/Prev"),
+                ("f", "Like"),
+            ];
+        }
         if self.focus == FocusPane::Queue {
             keys.extend([("Enter", "Play"), ("d", "Remove"), ("Tab", "Catalog")]);
         } else if self.selected_album.is_some() {
@@ -91,7 +107,8 @@ impl TuiApp {
             }
         }
         if self.player.queue().current().is_some() {
-            keys.extend([("Space", "Pause"), ("n/p", "Next/Prev"), ("f", "Like")]);
+            keys.extend([("Space", "Pause"), ("v", "Lyrics"), ("n/p", "Next/Prev")]);
+            keys.push(("f", "Like"));
         }
         if self.focus == FocusPane::Catalog && self.tab != Tab::Auth {
             keys.extend([("Tab", "Queue pane"), ("1-5", "Tabs")]);

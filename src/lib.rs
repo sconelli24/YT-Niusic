@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod browser_auth;
 pub mod config;
+pub mod cover;
 pub mod http;
 pub mod logging;
 pub mod media_keys;

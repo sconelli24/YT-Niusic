@@ -12,6 +12,7 @@ bytes = "1.12"
 crossterm = "0.29.0"
 directories = "6.0"
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }
 ratatui = { version = "0.30.2", features = ["crossterm_0_29"] }
 rfd = "0.18.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-all", "tracing"] }

@@ -47,13 +47,17 @@ impl TuiApp {
 
         self.draw_header(frame, chunks[0]);
 
-        let body = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-            .split(chunks[1]);
+        if self.player_view {
+            self.draw_now_playing(frame, chunks[1]);
+        } else {
+            let body = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+                .split(chunks[1]);
 
-        self.draw_catalog(frame, body[0]);
-        self.draw_queue(frame, body[1]);
+            self.draw_catalog(frame, body[0]);
+            self.draw_queue(frame, body[1]);
+        }
         self.draw_player(frame, chunks[2]);
         self.draw_help_line(frame, chunks[3]);
         if self.input_mode == InputMode::Help {

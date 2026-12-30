@@ -4,11 +4,13 @@
 //! - `input`: teclado, mouse y teclas multimedia.
 //! - `render`: dibujo; `rows` arma las filas de las listas y `help`, los atajos.
 //! - `artist`: página de un artista.
+//! - `now_playing`: portada y letra de la canción que suena.
 
 mod app;
 mod artist;
 mod help;
 mod input;
+mod now_playing;
 mod render;
 mod rows;
 
@@ -17,6 +19,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use image::RgbImage;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, MouseEventKind,
 };
@@ -29,6 +32,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::ListState;
 use tokio::sync::{mpsc, oneshot};
 
+use self::now_playing::NowPlaying;
 use crate::audio::{AudioEngine, PlaybackStatus};
 use crate::browser_auth::detect_chromium_browser;
 use crate::config::{AppPaths, AppSettings};
@@ -38,8 +42,8 @@ use crate::queue::RadioSeed;
 use crate::security::cleanup_stale_auth_profiles;
 use crate::updater::{check_for_updates, cleanup_previous_update_artifacts, UpdateInfo};
 use crate::ytm::{
-    AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, AuthStatus, LikeStatus, OAuthSession,
-    PlaylistSummary, RadioPage, ResolvedAudio, Track, YtmClient,
+    AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, AuthStatus, LikeStatus, Lyrics,
+    OAuthSession, PlaylistSummary, RadioPage, ResolvedAudio, Track, YtmClient,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,8 +91,18 @@ enum AsyncEvent {
     AlbumDetailLoaded(Result<AlbumDetail, String>),
     ArtistDetailLoaded(Result<ArtistDetail, String>),
     LibraryTracksLoaded(LibrarySection, Result<Vec<Track>, String>),
+    /// Canciones con Me gusta, para marcarlas en todas las listas.
+    LikesLoaded(Result<Vec<Track>, String>),
     LibraryAlbumsLoaded(Result<Vec<AlbumSummary>, String>),
     LibraryPlaylistsLoaded(Result<Vec<PlaylistSummary>, String>),
+    CoverLoaded {
+        url: String,
+        result: Result<RgbImage, String>,
+    },
+    LyricsLoaded {
+        track_id: String,
+        result: Result<Option<Lyrics>, String>,
+    },
     StreamResolved {
         request_id: u64,
         track_id: String,
@@ -171,6 +185,10 @@ struct TuiApp {
 
     catalog_state: ListState,
     queue_state: ListState,
+
+    /// Pantalla de portada y letra, en lugar del catálogo y la cola.
+    player_view: bool,
+    now_playing: Option<NowPlaying>,
 
     status_line: String,
 
@@ -260,6 +278,8 @@ impl TuiApp {
             loading_library: false,
             catalog_state,
             queue_state,
+            player_view: false,
+            now_playing: None,
             status_line,
             auth_status,
             session_expired: false,
@@ -289,6 +309,7 @@ impl TuiApp {
 
         if auth_status.has_cookie {
             app.load_library(LibrarySection::History);
+            app.load_likes();
             let ytm_check = app.ytm.clone();
             let tx_check = app.tx.clone();
             tokio::spawn(async move {
@@ -351,6 +372,8 @@ pub async fn run_tui(
             match event::read()? {
                 Event::Key(k) => app.handle_key(k),
                 Event::Mouse(m) => match m.kind {
+                    MouseEventKind::ScrollDown if app.player_view => app.scroll_lyrics(1),
+                    MouseEventKind::ScrollUp if app.player_view => app.scroll_lyrics(-1),
                     MouseEventKind::ScrollDown => app.move_selection(1),
                     MouseEventKind::ScrollUp => app.move_selection(-1),
                     _ => {}
@@ -420,6 +443,7 @@ mod tests {
         let settings = AppSettings {
             volume: 0.0,
             autoplay_enabled: false,
+            cover_in_color: false,
         };
         let ytm = YtmClient::new(&dir).unwrap();
         let audio = AudioEngine::spawn(tokio::runtime::Handle::current(), 0.0).unwrap();
@@ -448,6 +472,47 @@ mod tests {
         let screen = terminal.backend().to_string();
         println!("{screen}");
         screen
+    }
+
+    /// Requiere un dispositivo de audio.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn liked_songs_are_marked_in_every_list() {
+        let (mut app, _rx) = guest_app("yt_niusic_likes_test");
+        let track = |id: &str| Track {
+            id: id.into(),
+            title: format!("Song {id}"),
+            artist: "Artist".into(),
+            album: None,
+            duration_secs: None,
+            cover_url: None,
+        };
+        app.tab = Tab::Songs;
+        app.songs = vec![track("liked"), track("other"), track("removed")];
+        // Le quitó el Me gusta mientras la lista se estaba cargando
+        app.track_ratings
+            .insert("removed".into(), LikeStatus::Indifferent);
+        let likes = vec![track("liked"), track("removed")];
+
+        app.handle_async(AsyncEvent::LikesLoaded(Ok(likes.clone())));
+        assert!(!screen_text(&mut app, 100, 28).contains('♥'), "guest");
+
+        app.auth_status.has_cookie = true;
+        app.handle_async(AsyncEvent::LikesLoaded(Ok(likes)));
+        let screen = screen_text(&mut app, 100, 28);
+        assert!(screen.contains("♥ Song liked"));
+        assert_eq!(screen.matches('♥').count(), 1);
+
+        app.selected_artist = Some(ArtistDetail {
+            id: "UC1".into(),
+            name: "Artist".into(),
+            top_tracks: app.songs.clone(),
+            songs_playlist_id: None,
+            albums: Vec::new(),
+        });
+        app.tab = Tab::Artists;
+        assert!(screen_text(&mut app, 100, 28).contains("♥ Song liked"));
+        app.audio.stop();
     }
 
     /// Requiere red y un dispositivo de audio.
@@ -495,8 +560,27 @@ mod tests {
         for (width, height) in [(140, 30), (100, 28), (80, 24), (50, 16)] {
             let screen = screen_text(&mut app, width, height);
             assert!(screen.contains("kbps]"), "{width}x{height}");
+            assert!(!screen.contains("BUFFERING"), "{width}x{height}");
             assert!(screen.contains("[q] Quit"), "{width}x{height}");
         }
+
+        // Portada y letra
+        press(&mut app, "v");
+        pump_until(&mut app, &mut rx, "cover and lyrics", |a| {
+            a.now_playing.as_ref().is_some_and(|n| n.is_ready())
+        })
+        .await;
+        for (width, height) in [(140, 30), (80, 24), (45, 16), (20, 6)] {
+            let screen = screen_text(&mut app, width, height);
+            assert_eq!(screen.contains('▀'), width >= 80, "{width}x{height}");
+            assert_eq!(screen.contains("[c] Color"), width >= 80, "{width}x{height}");
+        }
+        press(&mut app, "jjc");
+        assert!(app.settings.cover_in_color);
+        assert!(screen_text(&mut app, 80, 24).contains("↑/↓ 3-"));
+        press(&mut app, "k\n\x1b");
+        assert!(!app.player_view && app.visible_artist().is_some());
+
         press(&mut app, "?");
         assert!(screen_text(&mut app, 80, 24).contains("Albums / playlists"));
         screen_text(&mut app, 20, 6);
@@ -534,12 +618,17 @@ mod tests {
         app.handle_os_media(OsMediaEvent::Next);
         app.tick();
         assert_eq!(*app.player.status(), PlaybackStatus::Buffering);
+        assert!(app.status_line.starts_with("BUFFERING: "));
         pump_until(&mut app, &mut rx, "next track", |a| {
             playing(a, &songs[1].id)
         })
         .await;
 
         assert!(screen_text(&mut app, 140, 30).contains("PLAYING"));
+        assert_eq!(
+            app.status_line,
+            format!("TRACK: {} — {}", songs[1].title, songs[1].artist)
+        );
         app.audio.stop();
     }
 }
