@@ -87,6 +87,8 @@ enum AsyncEvent {
     AlbumDetailLoaded(Result<AlbumDetail, String>),
     ArtistDetailLoaded(Result<ArtistDetail, String>),
     LibraryTracksLoaded(LibrarySection, Result<Vec<Track>, String>),
+    /// Canciones con Me gusta, para marcarlas en todas las listas.
+    LikesLoaded(Result<Vec<Track>, String>),
     LibraryAlbumsLoaded(Result<Vec<AlbumSummary>, String>),
     LibraryPlaylistsLoaded(Result<Vec<PlaylistSummary>, String>),
     StreamResolved {
@@ -289,6 +291,7 @@ impl TuiApp {
 
         if auth_status.has_cookie {
             app.load_library(LibrarySection::History);
+            app.load_likes();
             let ytm_check = app.ytm.clone();
             let tx_check = app.tx.clone();
             tokio::spawn(async move {
@@ -448,6 +451,47 @@ mod tests {
         let screen = terminal.backend().to_string();
         println!("{screen}");
         screen
+    }
+
+    /// Requiere un dispositivo de audio.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn liked_songs_are_marked_in_every_list() {
+        let (mut app, _rx) = guest_app("yt_niusic_likes_test");
+        let track = |id: &str| Track {
+            id: id.into(),
+            title: format!("Song {id}"),
+            artist: "Artist".into(),
+            album: None,
+            duration_secs: None,
+            cover_url: None,
+        };
+        app.tab = Tab::Songs;
+        app.songs = vec![track("liked"), track("other"), track("removed")];
+        // Le quitó el Me gusta mientras la lista se estaba cargando
+        app.track_ratings
+            .insert("removed".into(), LikeStatus::Indifferent);
+        let likes = vec![track("liked"), track("removed")];
+
+        app.handle_async(AsyncEvent::LikesLoaded(Ok(likes.clone())));
+        assert!(!screen_text(&mut app, 100, 28).contains('♥'), "guest");
+
+        app.auth_status.has_cookie = true;
+        app.handle_async(AsyncEvent::LikesLoaded(Ok(likes)));
+        let screen = screen_text(&mut app, 100, 28);
+        assert!(screen.contains("♥ Song liked"));
+        assert_eq!(screen.matches('♥').count(), 1);
+
+        app.selected_artist = Some(ArtistDetail {
+            id: "UC1".into(),
+            name: "Artist".into(),
+            top_tracks: app.songs.clone(),
+            songs_playlist_id: None,
+            albums: Vec::new(),
+        });
+        app.tab = Tab::Artists;
+        assert!(screen_text(&mut app, 100, 28).contains("♥ Song liked"));
+        app.audio.stop();
     }
 
     /// Requiere red y un dispositivo de audio.
