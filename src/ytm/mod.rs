@@ -80,6 +80,14 @@ pub struct ArtistDetail {
     pub albums: Vec<AlbumSummary>,
 }
 
+/// Letra de una canción, sin tiempos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lyrics {
+    pub body: String,
+    /// Quién la provee.
+    pub source: String,
+}
+
 /// Playlist guardada en la biblioteca.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistSummary {
@@ -632,6 +640,26 @@ impl YtmClient {
                 .or((player.details.duration > 0).then_some(player.details.duration)),
             content_length,
         })
+    }
+
+    /// Obtiene la letra de una canción, o `None` si YouTube Music no la tiene.
+    pub async fn get_lyrics(&self, video_id: &str) -> Result<Option<Lyrics>> {
+        let query = self.rp.query();
+        let details = query
+            .music_details(video_id)
+            .await
+            .context("Error al consultar la canción en YouTube Music")?;
+        let Some(lyrics_id) = details.lyrics_id else {
+            return Ok(None);
+        };
+        match query.music_lyrics(&lyrics_id).await {
+            Ok(lyrics) => Ok(Some(Lyrics {
+                body: lyrics.body,
+                source: lyrics.footer,
+            })),
+            Err(RpError::Extraction(ExtractionError::NotFound { .. })) => Ok(None),
+            Err(e) => Err(e).context("Error al cargar la letra"),
+        }
     }
 
     /// Consulta en YouTube Music si la canción actual tiene Me gusta, No me gusta o ninguno.

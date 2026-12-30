@@ -116,7 +116,7 @@ fn pad(s: &str, width: usize) -> String {
     out
 }
 
-fn truncate_str(s: &str, max_cols: usize) -> String {
+pub(super) fn truncate_str(s: &str, max_cols: usize) -> String {
     if s.width() <= max_cols {
         return s.to_string();
     }

@@ -9,9 +9,12 @@ use serde::{Deserialize, Serialize};
 /// Las credenciales/cookies de Google NUNCA se guardan aquí ni en el repositorio;
 /// se almacenan exclusivamente en el directorio de datos privado del usuario del SO.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub volume: f32,
     pub autoplay_enabled: bool,
+    /// Portada en sus colores originales en lugar de tonos ámbar.
+    pub cover_in_color: bool,
 }
 
 impl Default for AppSettings {
@@ -19,6 +22,7 @@ impl Default for AppSettings {
         Self {
             volume: 0.85,
             autoplay_enabled: true,
+            cover_in_color: false,
         }
     }
 }

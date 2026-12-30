@@ -203,6 +203,13 @@ impl TuiApp {
             return;
         }
 
+        if self.player_view
+            && self.input_mode == InputMode::Normal
+            && self.handle_player_view_key(key)
+        {
+            return;
+        }
+
         match self.input_mode {
             InputMode::Search => match key.code {
                 KeyCode::Esc => self.input_mode = InputMode::Normal,
@@ -253,6 +260,7 @@ impl TuiApp {
             },
             InputMode::Help => self.input_mode = InputMode::Normal,
             InputMode::Normal => match key.code {
+                KeyCode::Char('v') => self.open_player_view(),
                 KeyCode::Char('?') => self.input_mode = InputMode::Help,
                 KeyCode::Char('q') => {
                     self.cancel_browser_login();

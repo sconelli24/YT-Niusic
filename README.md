@@ -43,6 +43,7 @@ cargo build --release
 - `/` o `s`: buscar canciones, álbumes o artistas (`Enter` ejecuta, `Esc` sale)
 - `1`–`5` (o `F1`–`F5`): cambiar entre `SONGS`, `ALBUMS`, `LIBRARY`, `AUTH` y `ARTISTS`
 - `?`: ver todos los atajos (la línea inferior muestra los útiles en cada pantalla)
+- `v`: portada y letra de la canción que suena (`↑/↓` recorre la letra, `c` alterna la portada entre ámbar y color, `Esc` vuelve)
 - `Tab`: alternar foco entre el catálogo y la cola `UP NEXT`
 - `↑/↓` o `j/k` + `Enter`: navegar y reproducir (`Esc`/`Backspace` vuelve desde un álbum o un artista)
 - `Espacio`: Play / Pausa · `n`/`p`: Siguiente / Anterior · `←`/`→`: Seek ±10s · `+`/`-`: Volumen

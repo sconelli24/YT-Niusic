@@ -330,6 +330,7 @@ impl TuiApp {
             }
         }
         self.sync_media_overlay();
+        self.refresh_now_playing();
     }
 
     /// Refleja el estado de reproducción en el overlay multimedia del SO cuando cambia.
@@ -337,6 +338,12 @@ impl TuiApp {
         let status = self.player.status();
         if *status == self.last_media_status {
             return;
+        }
+        // El aviso de carga termina con ella; otros mensajes más recientes se conservan
+        if *status != PlaybackStatus::Buffering
+            && let Some(track) = self.status_line.strip_prefix("BUFFERING: ")
+        {
+            self.status_line = format!("TRACK: {track}");
         }
         let position = Some(self.player.position());
         match status {
@@ -576,6 +583,10 @@ impl TuiApp {
                     Ok(playlists) => self.library_playlists = playlists,
                     Err(e) => self.status_line = format!("LIB ERR: {e}"),
                 }
+            }
+            AsyncEvent::CoverLoaded { url, result } => self.on_cover_loaded(&url, result),
+            AsyncEvent::LyricsLoaded { track_id, result } => {
+                self.on_lyrics_loaded(&track_id, result);
             }
             AsyncEvent::StreamResolved {
                 request_id,
