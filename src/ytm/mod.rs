@@ -1,3 +1,4 @@
+mod history;
 mod premium;
 
 use std::path::Path;
@@ -411,18 +412,6 @@ impl YtmClient {
         load_remaining_pages(&mut playlist.tracks, &query).await;
 
         Ok(playlist.tracks.items.into_iter().map(map_track).collect())
-    }
-
-    /// Obtiene el historial reciente de YouTube Music de la cuenta vinculada (requiere cookies).
-    pub async fn get_history(&self) -> Result<Vec<Track>> {
-        let page = self
-            .rp
-            .query()
-            .music_history()
-            .await
-            .context("No se pudo cargar tu historial de YouTube Music (requiere sesión con cookies)")?;
-
-        Ok(page.items.into_iter().map(|h| map_track(h.item)).collect())
     }
 
     /// Obtiene álbumes guardados de la cuenta vinculada (requiere cookies).

@@ -204,3 +204,25 @@ async fn ytm_live_player_can_still_be_deciphered() {
     assert!(!result.contains(&signature), "signature should be transformed");
     assert!(!result.contains("AbCdEfGhIjKlMnOpQ"), "n should be transformed");
 }
+
+/// Usa la sesión guardada por la app. Solo lee, y no imprime datos del historial.
+#[tokio::test]
+#[ignore]
+async fn ytm_live_history() {
+    let paths = yt_niusic::config::AppPaths::resolve().expect("data dir");
+    let client = YtmClient::new(&paths.data_dir).expect("init YtmClient");
+
+    let tracks = client.get_history().await.expect("get_history");
+    assert!(!tracks.is_empty(), "should return tracks");
+    let count = |has: fn(&yt_niusic::ytm::Track) -> bool| tracks.iter().filter(|t| has(t)).count();
+    println!(
+        "{} tracks // {} with album, {} with duration, {} with cover, {} without artist, {} with dots in artist",
+        tracks.len(),
+        count(|t| t.album.is_some()),
+        count(|t| t.duration_secs.is_some()),
+        count(|t| t.cover_url.is_some()),
+        count(|t| t.artist == "Artista desconocido"),
+        count(|t| t.artist.contains('•')),
+    );
+    assert!(tracks.iter().all(|t| !t.id.is_empty() && !t.title.is_empty()));
+}

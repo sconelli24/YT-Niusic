@@ -37,7 +37,10 @@ pub fn init(data_dir: &Path) -> std::io::Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         tracing::error!("{info}");
-        default_hook(info);
+        // Un panic en una tarea de fondo no cierra la app: imprimirlo ensuciaría la interfaz.
+        if std::thread::current().name() == Some("main") {
+            default_hook(info);
+        }
     }));
     Ok(())
 }
